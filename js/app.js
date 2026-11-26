@@ -9,7 +9,9 @@
  *   - the collapsible play queue panel
  *   - importing local audio (file picker, folder picker, drag & drop)
  *   - rendering playlist rows and best-effort duration probing
- * Later tasks add playback, persistence, cover art, .m3u and the play queue.
+ *   - playback: one primary audio element behind transitionTo(), transport
+ *     buttons, live seek scrubbing, volume and mute
+ * Later tasks add shuffle/repeat, persistence, cover art, .m3u and the queue.
  */
 (function () {
   'use strict';
@@ -32,15 +34,34 @@
   var UNKNOWN_ARTIST = 'Unknown artist';
   var UNTITLED = 'Untitled';
 
+  /** Player-bar placeholders (mirror the markup in index.html). */
+  var NOTHING_PLAYING = 'Nothing playing';
+  var NO_ARTIST = '\u2014';
+  var EMPTY_LIBRARY = 'Nothing to play yet \u2014 add some music first.';
+
+  /** #seek is a percentage slider (min 0, max 100, step 1). */
+  var SEEK_PERCENT_MAX = 100;
+
   /* --- State ------------------------------------------------------------ */
 
   /**
    * The in-memory playlist. `tracks` holds track records:
    *   {id, file, name, title, artist, url, duration, coverUrl, coverBlob, order}
+   *
+   * `currentIndex` is a position in `tracks`; the authoritative pointer is the
+   * active track id (see setActiveTrack), so re-sorting the array cannot make
+   * the transport play the wrong row.
    */
   var state = {
     tracks: [],
-    currentIndex: -1 // nothing is selected on load — playback never auto-starts
+    currentIndex: -1, // nothing is selected on load — playback never auto-starts
+    isPlaying: false, // optimistic mirror of the element's play/pause state
+    isSeeking: false, // true while the user drags #seek (timeupdate stands down)
+    volume: 1,
+    muted: false,
+    // Reserved for the shuffle/repeat task (T5): the toggles are not wired yet.
+    shuffle: false,
+    repeatMode: 'off'
   };
 
   var refs = {}; // cached elements, filled in by init()
@@ -48,6 +69,22 @@
   var probeQueue = []; // tracks waiting for a duration probe
   var probesRunning = 0;
   var dragDepth = 0;
+
+  /**
+   * The single primary audio element. Created lazily on the first play request
+   * (never on load — the app must not auto-play) and swapped only by a future
+   * crossfade through transitionTo(). Every track change goes through it.
+   */
+  var currentAudio = null;
+
+  /** The id of the track `currentAudio` is loaded with; survives re-sorts. */
+  var activeTrackId = null;
+
+  /** track id -> true once the element reported a media error for that track. */
+  var failedTrackIds = {};
+
+  /** One entry per audio element that has transport listeners: {el, handlers}. */
+  var audioBindings = [];
 
   /* --- Tiny helpers ----------------------------------------------------- */
 
@@ -80,6 +117,26 @@
     refs.status.textContent = message || '';
     if (refs.status.classList) {
       refs.status.classList.toggle('is-error', !!isError);
+    }
+  }
+
+  /** numberOr(value, fallback) — number, or `fallback` when it is not finite. */
+  function numberOr(value, fallback) {
+    var numeric = Number(value);
+    return isFinite(numeric) ? numeric : fallback;
+  }
+
+  function clampPercent(value) {
+    var numeric = numberOr(value, 0);
+    if (numeric < 0) {
+      return 0;
+    }
+    return numeric > SEEK_PERCENT_MAX ? SEEK_PERCENT_MAX : numeric;
+  }
+
+  function toggleClass(element, name, on) {
+    if (element && element.classList) {
+      element.classList.toggle(name, !!on);
     }
   }
 
@@ -370,25 +427,777 @@
   /** Re-render every row from `state.tracks` (structure changes re-render). */
   function renderPlaylist() {
     rowByTrackId = {};
+    // The active track may have moved (sort/reorder/remove): re-derive the
+    // index from the track id before the rows are rebuilt.
+    syncActiveIndex();
     if (!refs.playlist) {
       return;
     }
 
     var nodes = [];
     for (var i = 0; i < state.tracks.length; i += 1) {
-      var record = buildTrackRow(state.tracks[i], i);
-      rowByTrackId[state.tracks[i].id] = record;
+      var track = state.tracks[i];
+      var record = buildTrackRow(track, i);
+      rowByTrackId[track.id] = record;
+      if (failedTrackIds[track.id]) {
+        toggleClass(record.row, 'is-failed', true);
+      }
       nodes.push(record.row);
     }
 
     replaceChildren(refs.playlist, nodes);
     updateEmptyState();
+    updateActiveRow();
   }
 
   function updateEmptyState() {
     if (refs.emptyState) {
       refs.emptyState.hidden = state.tracks.length > 0;
     }
+  }
+
+  /* --- Playback: the primary audio element ------------------------------ */
+
+  function isActiveAudio(audioEl) {
+    return !!audioEl && audioEl === currentAudio;
+  }
+
+  function indexOfTrackId(id) {
+    if (!id) {
+      return -1;
+    }
+    for (var i = 0; i < state.tracks.length; i += 1) {
+      if (state.tracks[i].id === id) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** The track the player bar is showing, or null when nothing is selected. */
+  function currentTrack() {
+    var index = state.currentIndex;
+    if (index < 0 || index >= state.tracks.length) {
+      return null;
+    }
+    return state.tracks[index];
+  }
+
+  /** Point the player at `track` (or at nothing) and keep currentIndex in step. */
+  function setActiveTrack(track) {
+    activeTrackId = track ? track.id : null;
+    state.currentIndex = track ? indexOfTrackId(track.id) : -1;
+  }
+
+  /**
+   * Re-derive currentIndex from the active track id. Sorting, reordering and
+   * removing tracks all move rows around, so the position has to be recomputed
+   * instead of trusted (the id is what actually identifies the audio).
+   */
+  function syncActiveIndex() {
+    if (activeTrackId === null) {
+      state.currentIndex = -1;
+      return;
+    }
+    state.currentIndex = indexOfTrackId(activeTrackId);
+  }
+
+  /**
+   * getCurrentAudio() — the single primary HTMLAudioElement, created on first
+   * use. Nothing is created on load, so the page can never auto-play.
+   */
+  function getCurrentAudio() {
+    if (currentAudio) {
+      return currentAudio;
+    }
+
+    var audio = null;
+    try {
+      audio = new Audio();
+    } catch (error) {
+      audio = null;
+    }
+    if (!audio) {
+      setStatus('This browser cannot create an audio element.', true);
+      return null;
+    }
+
+    audio.preload = 'auto';
+    currentAudio = audio;
+    bindAudioEvents(audio);
+    applyVolume();
+    return audio;
+  }
+
+  function findAudioBinding(audioEl) {
+    for (var i = 0; i < audioBindings.length; i += 1) {
+      if (audioBindings[i].el === audioEl) {
+        return audioBindings[i];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * bindAudioEvents(audioEl) — attach the transport listeners to `audioEl`.
+   *
+   * Binding an element twice replaces the previous listeners (no duplicates),
+   * and every handler ignores events from an element that is not the active
+   * one, so a future crossfade can bind a temporary second element without it
+   * stealing the player UI.
+   */
+  function bindAudioEvents(audioEl) {
+    if (!audioEl || typeof audioEl.addEventListener !== 'function') {
+      return;
+    }
+    unbindAudioEvents(audioEl);
+
+    var handlers = {
+      timeupdate: function () {
+        onAudioTimeUpdate(audioEl);
+      },
+      loadedmetadata: function () {
+        onAudioMetadata(audioEl);
+      },
+      durationchange: function () {
+        onAudioMetadata(audioEl);
+      },
+      play: function () {
+        onAudioPlay(audioEl);
+      },
+      pause: function () {
+        onAudioPause(audioEl);
+      },
+      ended: function () {
+        onAudioEnded(audioEl);
+      },
+      error: function () {
+        onAudioError(audioEl);
+      }
+    };
+
+    var types = Object.keys(handlers);
+    for (var i = 0; i < types.length; i += 1) {
+      audioEl.addEventListener(types[i], handlers[types[i]]);
+    }
+    audioBindings.push({ el: audioEl, handlers: handlers });
+  }
+
+  /** unbindAudioEvents(audioEl) — remove exactly the listeners we added. */
+  function unbindAudioEvents(audioEl) {
+    var binding = findAudioBinding(audioEl);
+    if (!binding) {
+      return;
+    }
+    var types = Object.keys(binding.handlers);
+    for (var i = 0; i < types.length; i += 1) {
+      if (typeof audioEl.removeEventListener === 'function') {
+        audioEl.removeEventListener(types[i], binding.handlers[types[i]]);
+      }
+    }
+    audioBindings.splice(audioBindings.indexOf(binding), 1);
+  }
+
+  /** Push state.volume / state.muted onto the element (if it exists yet). */
+  function applyVolume() {
+    if (!currentAudio) {
+      return; // getCurrentAudio() applies the stored values when it creates it
+    }
+    try {
+      currentAudio.volume = core.clampVolume(state.volume);
+      currentAudio.muted = state.muted === true;
+    } catch (error) {
+      /* A refused volume assignment must not break playback. */
+    }
+  }
+
+  /** Derive "is it playing" from the element when it can tell us. */
+  function deriveIsPlaying(audioEl) {
+    if (!audioEl) {
+      return false;
+    }
+    // Chrome can leave paused === false after a media error and even fire a
+    // 'play' event for the failed load, so a failed element is never playing.
+    if (audioEl.error) {
+      return false;
+    }
+    if (typeof audioEl.paused === 'boolean') {
+      return !audioEl.paused && audioEl.ended !== true;
+    }
+    return state.isPlaying;
+  }
+
+  /**
+   * playAudio(audioEl) — the only place that calls play(). Rejections (autoplay
+   * blocks, unsupported files, interruptions) are always handled: the promise
+   * gets a .catch and the synchronous throw path reports the same way.
+   */
+  function playAudio(audioEl) {
+    var audio = audioEl || currentAudio;
+    if (!audio) {
+      return;
+    }
+
+    var result = null;
+    try {
+      result = audio.play();
+    } catch (error) {
+      onPlayRejected(audio, error);
+      return;
+    }
+
+    if (result && typeof result.catch === 'function') {
+      result.catch(function (error) {
+        onPlayRejected(audio, error);
+      });
+    }
+
+    state.isPlaying = true;
+    updatePlayStateUi();
+  }
+
+  function onPlayRejected(audioEl, error) {
+    if (audioEl && !isActiveAudio(audioEl)) {
+      return; // a superseded element: its failure is not the user's problem
+    }
+    state.isPlaying = false;
+    updatePlayStateUi();
+    if (audioEl && audioEl.error && activeTrackId !== null && failedTrackIds[activeTrackId]) {
+      // The media-error handler already explained this one in a more useful
+      // way; don't replace it with the generic rejection message.
+      return;
+    }
+    setStatus(playbackErrorMessage(error), true);
+  }
+
+  function playbackErrorMessage(error) {
+    var name = error && error.name ? String(error.name) : '';
+    if (name === 'NotAllowedError') {
+      return 'Playback blocked by the browser \u2014 press play to start.';
+    }
+    if (name === 'NotSupportedError') {
+      return 'This file cannot be played in this browser.';
+    }
+    if (name === 'AbortError') {
+      return 'Playback was interrupted.';
+    }
+    return 'Playback could not start.';
+  }
+
+  function pausePlayback() {
+    state.isPlaying = false;
+    if (currentAudio && typeof currentAudio.pause === 'function') {
+      try {
+        currentAudio.pause();
+      } catch (error) {
+        /* nothing to do: the UI is already showing "paused" */
+      }
+    }
+    updatePlayStateUi();
+  }
+
+  /**
+   * transitionTo(track) — the single track-change entry point.
+   *
+   * Loads `track.url` into the primary element, refreshes the player bar, the
+   * row highlight and the seek UI, then starts playback with a handled play()
+   * promise. A future crossfade adds its volume ramp in here; nothing else in
+   * the app is allowed to assign currentAudio.src.
+   */
+  function transitionTo(track) {
+    if (!track || !track.url) {
+      setStatus('That track cannot be played.', true);
+      return null;
+    }
+
+    var audio = getCurrentAudio();
+    if (!audio) {
+      return null;
+    }
+
+    setActiveTrack(track);
+    clearTrackFailure(track);
+    state.isSeeking = false;
+
+    updateNowPlaying(track);
+    updateActiveRow();
+    resetSeekUi(track);
+
+    try {
+      audio.src = track.url;
+    } catch (error) {
+      setStatus('That track cannot be played.', true);
+      return audio;
+    }
+
+    applyVolume();
+    playAudio(audio);
+    return audio;
+  }
+
+  /* --- Player bar UI ---------------------------------------------------- */
+
+  function updateNowPlaying(track) {
+    if (refs.nowTitle) {
+      refs.nowTitle.textContent = track ? displayTitle(track) : NOTHING_PLAYING;
+    }
+    if (refs.nowArtist) {
+      refs.nowArtist.textContent = track ? displayArtist(track) : NO_ARTIST;
+    }
+    updateCoverArt(track);
+  }
+
+  /** Cover art is best-effort: T10 fills track.coverUrl, we only display it. */
+  function updateCoverArt(track) {
+    var img = refs.coverArt;
+    if (!img) {
+      return;
+    }
+    var url = track && track.coverUrl ? track.coverUrl : '';
+    if (url) {
+      if (typeof img.setAttribute === 'function') {
+        img.setAttribute('src', url);
+      } else {
+        img.src = url;
+      }
+      img.alt = displayTitle(track) + ' cover';
+      return;
+    }
+    if (typeof img.removeAttribute === 'function') {
+      img.removeAttribute('src');
+    } else {
+      img.src = '';
+    }
+    img.alt = '';
+  }
+
+  /** Mark/unmark one rendered row as failed (.is-failed). */
+  function setRowFailed(trackId, failed) {
+    var record = rowByTrackId[trackId];
+    if (record && record.row) {
+      toggleClass(record.row, 'is-failed', !!failed);
+    }
+  }
+
+  /** A fresh play attempt clears the previous failure marker for the track. */
+  function clearTrackFailure(track) {
+    if (!track) {
+      return;
+    }
+    failedTrackIds[track.id] = false;
+    setRowFailed(track.id, false);
+  }
+
+  /** Keep exactly one row highlighted and expose it to assistive tech. */
+  function updateActiveRow() {
+    if (!refs.playlist || typeof refs.playlist.querySelectorAll !== 'function') {
+      return;
+    }
+    var activeId = currentTrack() ? activeTrackId : null;
+    var rows = refs.playlist.querySelectorAll('.track-row');
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      var isActive = !!activeId && row.getAttribute('data-track-id') === activeId;
+      toggleClass(row, 'is-current', isActive);
+      if (isActive) {
+        row.setAttribute('aria-current', 'true');
+      } else {
+        row.removeAttribute('aria-current');
+      }
+    }
+  }
+
+  function updatePlayStateUi() {
+    var button = refs.playPause;
+    if (!button) {
+      return;
+    }
+    toggleClass(button, 'is-playing', state.isPlaying);
+    if (typeof button.setAttribute === 'function') {
+      button.setAttribute('aria-pressed', state.isPlaying ? 'true' : 'false');
+      button.setAttribute('aria-label', state.isPlaying ? 'Pause' : 'Play');
+    }
+    button.title = state.isPlaying ? 'Pause' : 'Play';
+  }
+
+  /* --- Seek bar, time labels and volume --------------------------------- */
+
+  /** The element's duration, or 0 when it is unknown / infinite. */
+  function mediaDuration(audioEl) {
+    if (!audioEl) {
+      return 0;
+    }
+    var seconds = numberOr(audioEl.duration, 0);
+    return seconds > 0 ? seconds : 0;
+  }
+
+  /** Element duration, falling back to the probed duration of the track. */
+  function knownDuration(audioEl) {
+    var fromElement = mediaDuration(audioEl);
+    if (fromElement > 0) {
+      return fromElement;
+    }
+    var track = currentTrack();
+    var fromTrack = track ? numberOr(track.duration, 0) : 0;
+    return fromTrack > 0 ? fromTrack : 0;
+  }
+
+  /** Mirror the element's position onto #current-time / #duration / #seek. */
+  function syncSeekUi(audioEl) {
+    var audio = audioEl || currentAudio;
+    var duration = knownDuration(audio);
+    var currentTime = audio ? numberOr(audio.currentTime, 0) : 0;
+    if (currentTime < 0 || !isFinite(currentTime)) {
+      currentTime = 0;
+    }
+
+    if (refs.currentTime) {
+      refs.currentTime.textContent = core.formatTime(currentTime);
+    }
+    if (refs.duration) {
+      refs.duration.textContent = core.formatTime(duration);
+    }
+    if (refs.seek) {
+      var percent = duration > 0 ? (currentTime / duration) * SEEK_PERCENT_MAX : 0;
+      refs.seek.value = String(Math.round(clampPercent(percent)));
+    }
+  }
+
+  /** Fresh track: nothing has been played yet, so show 0:00 / its duration. */
+  function resetSeekUi(track) {
+    if (refs.currentTime) {
+      refs.currentTime.textContent = core.formatTime(0);
+    }
+    if (refs.duration) {
+      var seconds = track ? numberOr(track.duration, 0) : 0;
+      refs.duration.textContent = core.formatTime(seconds > 0 ? seconds : 0);
+    }
+    if (refs.seek) {
+      refs.seek.value = '0';
+    }
+  }
+
+  /** Where the slider is pointing, in seconds; null when a seek is impossible. */
+  function seekTargetSeconds() {
+    if (!refs.seek) {
+      return null;
+    }
+    var percent = numberOr(refs.seek.value, null);
+    if (percent === null) {
+      return null;
+    }
+    var duration = knownDuration(currentAudio);
+    if (duration <= 0) {
+      return null;
+    }
+    return (clampPercent(percent) / SEEK_PERCENT_MAX) * duration;
+  }
+
+  /**
+   * Scrubbing is live: every input event moves the audio element, but
+   * state.isSeeking keeps timeupdate from overwriting the slider under the
+   * user's finger. change ends the drag and re-syncs the labels.
+   */
+  function onSeekInput() {
+    if (!currentAudio) {
+      return;
+    }
+    var target = seekTargetSeconds();
+    if (target === null) {
+      return;
+    }
+    state.isSeeking = true;
+    try {
+      currentAudio.currentTime = target;
+    } catch (error) {
+      state.isSeeking = false;
+      return;
+    }
+    if (refs.currentTime) {
+      refs.currentTime.textContent = core.formatTime(target);
+    }
+  }
+
+  function onSeekChange() {
+    if (currentAudio) {
+      var target = seekTargetSeconds();
+      if (target !== null) {
+        try {
+          currentAudio.currentTime = target;
+        } catch (error) {
+          /* the element refused this position; keep the last known one */
+        }
+      }
+    }
+    state.isSeeking = false;
+    syncSeekUi(currentAudio);
+  }
+
+  function onVolumeInput() {
+    if (!refs.volume) {
+      return;
+    }
+    state.volume = core.clampVolume(refs.volume.value, state.volume);
+    if (state.volume > 0) {
+      state.muted = false; // turning the volume up always unmutes
+    }
+    applyVolume();
+    syncVolumeUi();
+  }
+
+  function syncVolumeUi() {
+    if (refs.volume) {
+      refs.volume.value = String(state.volume);
+    }
+    var button = refs.mute;
+    if (!button) {
+      return;
+    }
+    toggleClass(button, 'is-muted', state.muted);
+    if (typeof button.setAttribute === 'function') {
+      button.setAttribute('aria-pressed', state.muted ? 'true' : 'false');
+      button.setAttribute('aria-label', state.muted ? 'Unmute' : 'Mute');
+    }
+    button.title = state.muted ? 'Unmute' : 'Mute';
+  }
+
+  function toggleMute() {
+    state.muted = !state.muted;
+    applyVolume();
+    syncVolumeUi();
+  }
+
+  /* --- Audio element events (only the active element drives the UI) ------ */
+
+  function onAudioTimeUpdate(audioEl) {
+    if (!isActiveAudio(audioEl) || state.isSeeking) {
+      return; // never fight the slider while it is being dragged
+    }
+    syncSeekUi(audioEl);
+  }
+
+  function onAudioMetadata(audioEl) {
+    if (!isActiveAudio(audioEl)) {
+      return;
+    }
+    var visible = knownDuration(audioEl);
+    if (refs.duration) {
+      refs.duration.textContent = core.formatTime(visible);
+    }
+    if (refs.currentTime) {
+      refs.currentTime.textContent = core.formatTime(numberOr(audioEl.currentTime, 0));
+    }
+  }
+
+  function onAudioPlay(audioEl) {
+    if (!isActiveAudio(audioEl)) {
+      return;
+    }
+    state.isPlaying = deriveIsPlaying(audioEl);
+    updatePlayStateUi();
+  }
+
+  function onAudioPause(audioEl) {
+    if (!isActiveAudio(audioEl)) {
+      return;
+    }
+    state.isPlaying = deriveIsPlaying(audioEl);
+    updatePlayStateUi();
+  }
+
+  /**
+   * The track ended. Basic transport for now: play the next track, or stop.
+   * (T5 replaces the resolution with upNext + repeat/shuffle.)
+   */
+  function onAudioEnded(audioEl) {
+    if (!isActiveAudio(audioEl)) {
+      return;
+    }
+    state.isPlaying = false;
+    updatePlayStateUi();
+
+    var next = resolveNextIndex(false);
+    if (next < 0) {
+      setStatus('End of playlist.', false);
+      return;
+    }
+    transitionTo(state.tracks[next]);
+  }
+
+  /**
+   * A media error is final for this track: mark the row failed, reset the
+   * transport, report it and stop. No auto-advance — an unplayable file must
+   * not cascade through the library.
+   */
+  function onAudioError(audioEl) {
+    if (!isActiveAudio(audioEl)) {
+      return;
+    }
+    state.isPlaying = false;
+    updatePlayStateUi();
+
+    var track = currentTrack();
+    if (!track) {
+      setStatus('Playback error.', true);
+      return;
+    }
+    failedTrackIds[track.id] = true;
+    setRowFailed(track.id, true);
+    setStatus('Cannot play "' + displayTitle(track) + '" \u2014 the file may be unsupported or corrupt.', true);
+  }
+
+  /* --- Transport -------------------------------------------------------- */
+
+  function resolveNextIndex(manual) {
+    return core.resolveNext({
+      index: state.currentIndex,
+      length: state.tracks.length,
+      repeatMode: state.repeatMode,
+      shuffle: state.shuffle,
+      allowRepeatOne: manual !== true
+    });
+  }
+
+  function resolvePrevIndex() {
+    return core.resolvePrev({
+      index: state.currentIndex,
+      length: state.tracks.length,
+      repeatMode: state.repeatMode,
+      shuffle: state.shuffle
+    });
+  }
+
+  function goToNext(manual) {
+    if (!state.tracks.length) {
+      setStatus(EMPTY_LIBRARY);
+      return false;
+    }
+    var index = resolveNextIndex(manual);
+    if (index < 0) {
+      setStatus('End of playlist.');
+      return false;
+    }
+    transitionTo(state.tracks[index]);
+    return true;
+  }
+
+  function goToPrevious() {
+    if (!state.tracks.length) {
+      setStatus(EMPTY_LIBRARY);
+      return false;
+    }
+    // T12 checks history first; until then this is a plain playlist step.
+    var index = resolvePrevIndex();
+    if (index < 0) {
+      setStatus('Start of playlist.');
+      return false;
+    }
+    transitionTo(state.tracks[index]);
+    return true;
+  }
+
+  /** Start from the head of the playlist (or the shuffle head, once T5 lands). */
+  function startPlayback() {
+    var index = resolveNextIndex(false);
+    if (index < 0) {
+      setStatus(EMPTY_LIBRARY);
+      return false;
+    }
+    transitionTo(state.tracks[index]);
+    return true;
+  }
+
+  function togglePlayPause() {
+    if (!state.tracks.length) {
+      setStatus(EMPTY_LIBRARY);
+      return;
+    }
+    var playing = currentAudio ? deriveIsPlaying(currentAudio) : state.isPlaying;
+    if (playing) {
+      pausePlayback();
+      return;
+    }
+    if (!currentTrack()) {
+      startPlayback();
+      return;
+    }
+    playAudio(getCurrentAudio());
+  }
+
+  /* --- Transport wiring ------------------------------------------------- */
+
+  /** Row selection lives on the list (delegation) so re-renders keep working. */
+  function onPlaylistClick(event) {
+    var target = event ? event.target : null;
+    if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    // Ignore clicks on the row actions added by later tasks.
+    if (target.closest('button, a, input, .play-next, .remove-track')) {
+      return;
+    }
+    var row = target.closest('.track-row');
+    if (!row) {
+      return;
+    }
+
+    var trackId = row.getAttribute('data-track-id');
+    var index = indexOfTrackId(trackId);
+    if (index < 0) {
+      index = numberOr(row.getAttribute('data-index'), -1);
+    }
+    var track = state.tracks[index];
+    if (!track) {
+      return;
+    }
+
+    if (index === state.currentIndex && currentAudio && currentAudio.src) {
+      // Re-selecting the current row resumes / restarts it, it does not fade.
+      clearTrackFailure(track);
+      playAudio(currentAudio);
+      return;
+    }
+    transitionTo(track);
+  }
+
+  function initPlayback() {
+    if (refs.playPause) {
+      refs.playPause.addEventListener('click', function () {
+        togglePlayPause();
+      });
+    }
+    if (refs.prev) {
+      refs.prev.addEventListener('click', function () {
+        goToPrevious();
+      });
+    }
+    if (refs.next) {
+      refs.next.addEventListener('click', function () {
+        goToNext(true);
+      });
+    }
+    if (refs.seek) {
+      refs.seek.addEventListener('input', onSeekInput);
+      refs.seek.addEventListener('change', onSeekChange);
+    }
+    if (refs.volume) {
+      refs.volume.addEventListener('input', onVolumeInput);
+    }
+    if (refs.mute) {
+      refs.mute.addEventListener('click', function () {
+        toggleMute();
+      });
+    }
+    if (refs.playlist) {
+      refs.playlist.addEventListener('click', onPlaylistClick);
+    }
+
+    // Reflect the initial state without touching the audio element: no
+    // element, no playback and no status message until the user asks.
+    state.volume = core.clampVolume(state.volume);
+    syncVolumeUi();
+    updatePlayStateUi();
+    resetSeekUi(null);
   }
 
   /* --- Import wiring ---------------------------------------------------- */
@@ -557,13 +1366,32 @@
     refs.status = byId('status');
     refs.queueToggle = byId('queue-toggle');
     refs.queuePanel = byId('queue-panel');
+    // Player bar
+    refs.nowTitle = byId('now-title');
+    refs.nowArtist = byId('now-artist');
+    refs.coverArt = byId('cover-art');
+    refs.playPause = byId('play-pause');
+    refs.prev = byId('prev');
+    refs.next = byId('next');
+    refs.seek = byId('seek');
+    refs.currentTime = byId('current-time');
+    refs.duration = byId('duration');
+    refs.volume = byId('volume');
+    refs.mute = byId('mute');
   }
 
   /**
    * Small internal API. The tests in test/app-contract.test.js drive the app
-   * through DOM events, and the later feature tasks (playback, persistence,
-   * cover art, .m3u, queue) share this one state object instead of keeping
-   * their own copies.
+   * through DOM events, and the later feature tasks (shuffle/repeat,
+   * persistence, cover art, .m3u, queue) share this one state object instead of
+   * keeping their own copies.
+   *
+   * Playback hooks for the next tasks:
+   *   - transitionTo(track) is the ONLY track-change entry point (T14 adds the
+   *     crossfade ramp inside it and swaps `currentAudio` there).
+   *   - bindAudioEvents(el) / unbindAudioEvents(el) attach/remove the transport
+   *     listeners, so a temporary second element can be bound safely.
+   *   - getCurrentAudio() creates the primary element lazily on first use.
    */
   var appApi = {
     state: state,
@@ -572,13 +1400,35 @@
     renderPlaylist: renderPlaylist,
     updateEmptyState: updateEmptyState,
     renumberOrders: renumberOrders,
-    setStatus: setStatus
+    setStatus: setStatus,
+    // playback
+    getCurrentAudio: getCurrentAudio,
+    bindAudioEvents: bindAudioEvents,
+    unbindAudioEvents: unbindAudioEvents,
+    transitionTo: transitionTo,
+    playAudio: playAudio,
+    pausePlayback: pausePlayback,
+    togglePlayPause: togglePlayPause,
+    nextTrack: function () {
+      return goToNext(true);
+    },
+    prevTrack: goToPrevious,
+    selectTrack: function (index) {
+      var track = state.tracks[index];
+      if (!track) {
+        return false;
+      }
+      transitionTo(track);
+      return true;
+    },
+    updateActiveRow: updateActiveRow
   };
 
   function init() {
     document.documentElement.classList.add('js-ready');
     cacheRefs();
     initQueuePanel();
+    initPlayback();
     initImport();
     renderPlaylist();
     if (typeof window !== 'undefined') {

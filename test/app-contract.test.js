@@ -394,6 +394,12 @@ class FakeAudio {
     this.preload = '';
     this.src = '';
     this.duration = NaN;
+    this.currentTime = 0;
+    this.paused = true;
+    this.ended = false;
+    this.error = null;
+    this.volume = 1;
+    this.muted = false;
     this.loadCalls = 0;
     this.playCalls = 0;
     this.pauseCalls = 0;
@@ -454,11 +460,14 @@ class FakeAudio {
 
   play() {
     this.playCalls += 1;
+    this.paused = false;
+    this.ended = false;
     return Promise.resolve();
   }
 
   pause() {
     this.pauseCalls += 1;
+    this.paused = true;
   }
 }
 
@@ -576,6 +585,42 @@ function rowIds(harness) {
   return rows(harness).map((row) => row.getAttribute('data-track-id'));
 }
 
+/**
+ * Dispatch a click the way bubbling would deliver it to the delegated
+ * listener on #playlist (the fake DOM does not bubble, so we name the target).
+ */
+function clickRow(harness, index, selector) {
+  const row = rows(harness)[index];
+  if (!row) {
+    throw new Error(`no row at index ${index}`);
+  }
+  const target = selector ? row.querySelector(selector) : row;
+  harness.byId('playlist').dispatchEvent({ type: 'click', target });
+  return target;
+}
+
+function clickById(harness, id) {
+  const element = harness.byId(id);
+  element.dispatchEvent({ type: 'click', target: element });
+  return element;
+}
+
+/** The primary (player-bar) element, i.e. the one created with preload=auto. */
+function primaryAudio(harness) {
+  return harness.audios.find((audio) => audio.preload === 'auto') || null;
+}
+
+function setSlider(harness, id, value, type) {
+  const element = harness.byId(id);
+  element.value = String(value);
+  element.dispatchEvent({ type: type || 'input', target: element });
+  return element;
+}
+
+function tick() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /* =========================================================================
  * Static contract: classic script, no modules, no innerHTML
  * ====================================================================== */
@@ -599,6 +644,586 @@ test('js/app.js wires the pickers, the drop target and the object-URL imports', 
   assert.match(appSource, /preload = 'metadata'/);
   assert.match(appSource, /clearTimeout\(/, 'the duration probe must clear its timeout');
 });
+
+test('js/app.js keeps exactly one play() call site, guarded by try/catch and .catch', () => {
+  const playCalls = appSource.match(/\.play\(\)/g) || [];
+  assert.equal(playCalls.length, 1, 'every play() must go through playAudio()');
+  assert.match(appSource, /function playAudio\(/);
+  assert.match(appSource, /result\.catch\(/, 'play() rejections must be handled');
+  assert.match(appSource, /try \{\s*result = audio\.play\(\);/, 'a throwing play() must be caught');
+  assert.match(appSource, /function transitionTo\(track\)/);
+  assert.match(appSource, /function bindAudioEvents\(audioEl\)/);
+  assert.match(appSource, /function unbindAudioEvents\(audioEl\)/);
+  assert.match(appSource, /state\.isSeeking/, 'timeupdate must respect the seek drag guard');
+});
+
+/* =========================================================================
+ * Playback: selecting rows, transport, seek, volume, errors
+ * ====================================================================== */
+
+test('load: nothing is created and nothing plays before the user asks', () => {
+  const harness = createSandbox();
+
+  assert.equal(harness.app.getCurrentAudio, harness.app.getCurrentAudio);
+  assert.equal(typeof harness.app.getCurrentAudio, 'function');
+  assert.equal(harness.audios.length, 0, 'no audio element is created on load');
+  assert.equal(primaryAudio(harness), null);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('now-title').textContent, '');
+  assert.equal(harness.byId('play-pause').getAttribute('aria-pressed'), 'false');
+  assert.equal(harness.byId('volume').value, '1');
+});
+
+test('playback: selecting a row starts that track and updates the player bar', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('01 - Daft Punk - One More Time.mp3', 'audio/mpeg'),
+    makeFile('02 - Beyonce - Halo.mp3', 'audio/mpeg')
+  ]);
+
+  clickRow(harness, 1);
+
+  const audio = primaryAudio(harness);
+  const tracks = harness.app.state.tracks;
+  assert.ok(audio, 'the primary element is created on the first play request');
+  assert.equal(audio.src, tracks[1].url);
+  assert.equal(audio.playCalls, 1);
+  assert.equal(audio.paused, false);
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(harness.app.state.isPlaying, true);
+
+  assert.equal(harness.byId('now-title').textContent, 'Halo');
+  assert.equal(harness.byId('now-artist').textContent, 'Beyonce');
+
+  const [firstRow, secondRow] = rows(harness);
+  assert.equal(secondRow.classList.contains('is-current'), true);
+  assert.equal(secondRow.getAttribute('aria-current'), 'true');
+  assert.equal(firstRow.classList.contains('is-current'), false);
+  assert.equal(firstRow.hasAttribute('aria-current'), false);
+
+  const playPause = harness.byId('play-pause');
+  assert.equal(playPause.classList.contains('is-playing'), true);
+  assert.equal(playPause.getAttribute('aria-pressed'), 'true');
+  assert.equal(playPause.getAttribute('aria-label'), 'Pause');
+  assert.equal(harness.byId('current-time').textContent, '0:00');
+});
+
+test('playback: switching rows reuses the one element and moves the highlight', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const firstUrl = audio.src;
+
+  clickRow(harness, 1);
+
+  assert.equal(primaryAudio(harness), audio, 'never a second primary element');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
+  assert.notEqual(audio.src, firstUrl);
+  assert.equal(audio.src, harness.app.state.tracks[1].url);
+  assert.equal(audio.playCalls, 2);
+  assert.equal(rows(harness)[0].classList.contains('is-current'), false);
+  assert.equal(rows(harness)[1].classList.contains('is-current'), true);
+  assert.equal(harness.byId('now-title').textContent, 'b');
+});
+
+test('playback: clicking the current row resumes instead of reloading it', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const url = audio.src;
+  audio.paused = true; // e.g. the user paused it
+
+  clickRow(harness, 0);
+
+  assert.equal(audio.src, url, 'the source is untouched');
+  assert.equal(audio.playCalls, 2);
+  assert.equal(harness.app.state.isPlaying, true);
+});
+
+test('playback: clicks on row actions and buttons never start playback', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  const row = rows(harness)[0];
+  const action = harness.doc.createElement('button');
+  action.className = 'play-next';
+  row.appendChild(action);
+
+  clickRow(harness, 0, '.play-next');
+
+  assert.equal(primaryAudio(harness), null, 'no primary element is created');
+  assert.equal(harness.app.state.currentIndex, -1);
+  assert.equal(harness.byId('now-title').textContent, '');
+});
+
+test('playback: the cover art slot is cleared when a track has no cover yet', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  clickRow(harness, 0);
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false);
+
+  harness.app.state.tracks[0].coverUrl = 'blob:cover/1';
+  clickById(harness, 'next'); // no next track: nothing changes
+  harness.app.transitionTo(harness.app.state.tracks[0]);
+  assert.equal(harness.byId('cover-art').getAttribute('src'), 'blob:cover/1');
+  assert.equal(harness.byId('cover-art').alt, 'a cover');
+});
+
+test('transport: play-pause pauses and resumes the current track', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  clickById(harness, 'play-pause');
+
+  assert.equal(audio.pauseCalls, 1);
+  assert.equal(audio.paused, true);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+  assert.equal(harness.byId('play-pause').getAttribute('aria-label'), 'Play');
+
+  clickById(harness, 'play-pause');
+
+  assert.equal(audio.playCalls, 2);
+  assert.equal(harness.app.state.isPlaying, true);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), true);
+});
+
+test('transport: play-pause starts from the top when nothing is selected', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('01 - A - First.mp3', 'audio/mpeg'),
+    makeFile('02 - B - Second.mp3', 'audio/mpeg')
+  ]);
+
+  clickById(harness, 'play-pause');
+
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(primaryAudio(harness).src, harness.app.state.tracks[0].url);
+  assert.equal(harness.byId('now-title').textContent, 'First');
+});
+
+test('transport: play-pause with an empty library explains itself and creates no element', () => {
+  const harness = createSandbox();
+
+  clickById(harness, 'play-pause');
+
+  assert.equal(harness.audios.length, 0);
+  assert.match(harness.byId('status').textContent, /Nothing to play yet/);
+  assert.equal(harness.app.state.currentIndex, -1);
+});
+
+test('transport: next and prev step through the playlist and stop at the edges', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg'),
+    makeFile('c.mp3', 'audio/mpeg')
+  ]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const tracks = harness.app.state.tracks;
+
+  clickById(harness, 'next');
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(audio.src, tracks[1].url);
+
+  clickById(harness, 'next');
+  assert.equal(harness.app.state.currentIndex, 2);
+  assert.equal(audio.src, tracks[2].url);
+
+  clickById(harness, 'next');
+  assert.equal(harness.app.state.currentIndex, 2, 'repeat is off: the last track stays');
+  assert.match(harness.byId('status').textContent, /End of playlist/);
+  assert.equal(audio.src, tracks[2].url);
+
+  clickById(harness, 'prev');
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(audio.src, tracks[1].url);
+
+  clickById(harness, 'prev');
+  assert.equal(harness.app.state.currentIndex, 0);
+
+  clickById(harness, 'prev');
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.match(harness.byId('status').textContent, /Start of playlist/);
+});
+
+test('transport: an ended track advances once, and stops at the end', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const tracks = harness.app.state.tracks;
+
+  audio.paused = true;
+  audio.ended = true;
+  audio.emit('ended');
+
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(audio.src, tracks[1].url);
+  assert.equal(harness.app.state.isPlaying, true);
+
+  audio.ended = true;
+  audio.paused = true;
+  audio.emit('ended');
+
+  assert.equal(harness.app.state.currentIndex, 1, 'the last track does not wrap');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.match(harness.byId('status').textContent, /End of playlist/);
+});
+
+test('transport: re-rendering keeps the highlight on the same track', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+  clickRow(harness, 1);
+
+  // Simulate a reorder (T11/T13 call renderPlaylist after moving tracks).
+  harness.app.state.tracks.reverse();
+  harness.app.renderPlaylist();
+
+  assert.equal(harness.app.state.currentIndex, 0, 'the index follows the track id');
+  assert.equal(rows(harness)[0].classList.contains('is-current'), true);
+  assert.equal(rows(harness)[1].classList.contains('is-current'), false);
+});
+
+/* =========================================================================
+ * Seek bar
+ * ====================================================================== */
+
+test('seek: metadata fills the duration and timeupdate moves the slider', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  audio.duration = 200;
+  audio.emit('loadedmetadata');
+  assert.equal(harness.byId('duration').textContent, '3:20');
+
+  audio.currentTime = 50;
+  audio.emit('timeupdate');
+  assert.equal(harness.byId('current-time').textContent, '0:50');
+  assert.equal(harness.byId('seek').value, '25');
+
+  audio.currentTime = 200;
+  audio.emit('timeupdate');
+  assert.equal(harness.byId('current-time').textContent, '3:20');
+  assert.equal(harness.byId('seek').value, '100');
+});
+
+test('seek: an infinite duration is treated as unknown', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('stream.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  audio.duration = Infinity;
+  audio.emit('durationchange');
+
+  assert.equal(harness.byId('duration').textContent, '0:00');
+  assert.equal(harness.byId('seek').value, '0');
+});
+
+test('seek: dragging scrubs live and timeupdate never fights the thumb', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  audio.duration = 200;
+  audio.emit('loadedmetadata');
+
+  setSlider(harness, 'seek', 80, 'input');
+  assert.equal(harness.app.state.isSeeking, true);
+  assert.equal(audio.currentTime, 160, 'the scrub is applied immediately');
+  assert.equal(harness.byId('current-time').textContent, '2:40');
+
+  // A stale timeupdate from the pre-drag position must not move the slider.
+  audio.currentTime = 12;
+  audio.emit('timeupdate');
+  assert.equal(harness.byId('seek').value, '80');
+  assert.equal(harness.byId('current-time').textContent, '2:40');
+
+  setSlider(harness, 'seek', 80, 'change');
+  assert.equal(harness.app.state.isSeeking, false);
+
+  audio.currentTime = 160;
+  audio.emit('timeupdate');
+  assert.equal(harness.byId('seek').value, '80');
+  assert.equal(harness.byId('current-time').textContent, '2:40');
+});
+
+test('seek: a seek without a known duration is ignored safely', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  setSlider(harness, 'seek', 60, 'input');
+
+  assert.equal(harness.app.state.isSeeking, false);
+  assert.equal(audio.currentTime, 0);
+});
+
+/* =========================================================================
+ * Volume and mute
+ * ====================================================================== */
+
+test('volume: the slider drives the element and clears mute above zero', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  setSlider(harness, 'volume', 0.4);
+  assert.equal(harness.app.state.volume, 0.4);
+  assert.equal(audio.volume, 0.4);
+
+  clickById(harness, 'mute');
+  assert.equal(harness.app.state.muted, true);
+  assert.equal(audio.muted, true);
+  assert.equal(harness.byId('mute').classList.contains('is-muted'), true);
+  assert.equal(harness.byId('mute').getAttribute('aria-pressed'), 'true');
+  assert.equal(harness.byId('mute').getAttribute('aria-label'), 'Unmute');
+
+  setSlider(harness, 'volume', 0.7);
+  assert.equal(harness.app.state.muted, false, 'volume > 0 clears muted');
+  assert.equal(audio.muted, false);
+  assert.equal(audio.volume, 0.7);
+  assert.equal(harness.byId('mute').classList.contains('is-muted'), false);
+  assert.equal(harness.byId('mute').getAttribute('aria-pressed'), 'false');
+});
+
+test('volume: mute toggles back on, and zero volume is clamped and kept', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  clickById(harness, 'mute');
+  clickById(harness, 'mute');
+  assert.equal(harness.app.state.muted, false);
+  assert.equal(audio.muted, false);
+
+  clickById(harness, 'mute');
+  setSlider(harness, 'volume', 0);
+  assert.equal(harness.app.state.volume, 0);
+  assert.equal(audio.volume, 0);
+  assert.equal(harness.app.state.muted, true, 'volume 0 leaves mute alone');
+});
+
+test('volume: the stored values are applied when the element is created', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  setSlider(harness, 'volume', 0.25);
+  clickById(harness, 'mute');
+  clickRow(harness, 0);
+
+  const audio = primaryAudio(harness);
+  assert.equal(audio.volume, 0.25);
+  assert.equal(audio.muted, true);
+});
+
+/* =========================================================================
+ * Failure handling
+ * ====================================================================== */
+
+test('error: a media error marks the row failed, stops, and never auto-advances', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('broken.mp3', 'audio/mpeg'),
+    makeFile('fine.mp3', 'audio/mpeg')
+  ]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const url = audio.src;
+  const playCalls = audio.playCalls;
+
+  audio.emit('error');
+
+  assert.equal(rows(harness)[0].classList.contains('is-failed'), true);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+  assert.match(harness.byId('status').textContent, /Cannot play "broken"/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+  assert.equal(audio.src, url, 'the failed source is left alone');
+  assert.equal(audio.playCalls, playCalls, 'no auto-advance to the next track');
+  assert.equal(harness.app.state.currentIndex, 0);
+
+  // Chrome leaves paused === false after a failed load and may even fire
+  // 'play' for it; a failed element must never look like it is playing.
+  audio.error = { code: 4 };
+  audio.paused = false;
+  audio.emit('play');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+  assert.match(harness.byId('status').textContent, /Cannot play "broken"/,
+    'the media-error message must not be replaced by a generic one');
+
+  // The marker survives a re-render, and a fresh attempt clears it.
+  harness.app.renderPlaylist();
+  assert.equal(rows(harness)[0].classList.contains('is-failed'), true);
+
+  clickRow(harness, 1);
+  clickRow(harness, 0);
+  assert.equal(rows(harness)[0].classList.contains('is-failed'), false);
+});
+
+test('error: a media error message survives the play() rejection that follows it', async () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('broken.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  audio.error = { code: 4 }; // Chrome's MediaError on a failed load
+  audio.emit('error');
+  const specific = harness.byId('status').textContent;
+  assert.match(specific, /Cannot play "broken"/);
+
+  audio.play = () => {
+    const error = new Error('no supported source');
+    error.name = 'NotSupportedError';
+    return Promise.reject(error);
+  };
+  harness.app.playAudio(audio);
+  await tick();
+
+  assert.equal(harness.byId('status').textContent, specific, 'the specific message wins');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('error: a rejected play() is caught and reported without unhandled rejections', async () => {  const harness = createSandbox();
+  harness.box.Audio = function rejectingAudio() {
+    const audio = new FakeAudio();
+    harness.audios.push(audio);
+    audio.play = () => {
+      audio.playCalls += 1;
+      const error = new Error('autoplay blocked');
+      error.name = 'NotAllowedError';
+      return Promise.reject(error);
+    };
+    return audio;
+  };
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  clickRow(harness, 0);
+  await tick();
+
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+  assert.match(harness.byId('status').textContent, /Playback blocked/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('error: a synchronously throwing play() is caught too', () => {
+  const harness = createSandbox();
+  harness.box.Audio = function throwingAudio() {
+    const audio = new FakeAudio();
+    harness.audios.push(audio);
+    audio.play = () => {
+      audio.playCalls += 1;
+      throw new Error('nope');
+    };
+    return audio;
+  };
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  clickRow(harness, 0); // must not throw out of the click handler
+
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.match(harness.byId('status').textContent, /Playback could not start/);
+});
+
+/* =========================================================================
+ * The playback API the later tasks build on
+ * ====================================================================== */
+
+test('api: bindAudioEvents/unbindAudioEvents manage one set of listeners', () => {
+  const harness = createSandbox();
+
+  assert.equal(typeof harness.app.bindAudioEvents, 'function');
+  assert.equal(typeof harness.app.unbindAudioEvents, 'function');
+  assert.equal(typeof harness.app.transitionTo, 'function');
+  assert.equal(typeof harness.app.nextTrack, 'function');
+  assert.equal(typeof harness.app.prevTrack, 'function');
+
+  const extra = new FakeAudio();
+  harness.app.bindAudioEvents(extra);
+  assert.equal(extra.listenerCount('timeupdate'), 1);
+  assert.equal(extra.listenerCount('ended'), 1);
+
+  harness.app.bindAudioEvents(extra); // idempotent: never doubles up
+  assert.equal(extra.listenerCount('timeupdate'), 1);
+
+  harness.app.unbindAudioEvents(extra);
+  for (const type of ['timeupdate', 'loadedmetadata', 'durationchange', 'play', 'pause', 'ended', 'error']) {
+    assert.equal(extra.listenerCount(type), 0, `${type} listener should be removed`);
+  }
+  harness.app.unbindAudioEvents(extra); // unknown element: harmless no-op
+});
+
+test('api: the primary element is bound exactly once and only it drives the UI', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  assert.equal(audio.listenerCount('timeupdate'), 1);
+
+  audio.duration = 100;
+  audio.emit('loadedmetadata');
+  assert.equal(harness.byId('duration').textContent, '1:40');
+
+  // A short-lived element (the future crossfade partner) must stay inert.
+  const other = new FakeAudio();
+  harness.app.bindAudioEvents(other);
+  other.duration = 999;
+  other.currentTime = 50;
+  other.emit('loadedmetadata');
+  other.emit('timeupdate');
+  other.emit('error');
+  other.emit('play');
+
+  assert.equal(harness.byId('duration').textContent, '1:40');
+  assert.equal(harness.byId('seek').value, '0');
+  assert.equal(rows(harness)[0].classList.contains('is-failed'), false);
+  assert.equal(harness.app.state.isPlaying, true);
+});
+
+test('api: transitionTo is the single track-change entry point', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+
+  const audio = harness.app.transitionTo(harness.app.state.tracks[1]);
+
+  assert.equal(audio, primaryAudio(harness));
+  assert.equal(audio.src, harness.app.state.tracks[1].url);
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(harness.byId('now-title').textContent, 'b');
+  assert.equal(rows(harness)[1].classList.contains('is-current'), true);
+});
+
 
 /* =========================================================================
  * Boot
