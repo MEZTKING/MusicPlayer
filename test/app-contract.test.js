@@ -471,7 +471,95 @@ class FakeAudio {
   }
 }
 
-function createSandbox() {
+function createFakeStorage() {
+  const data = new Map();
+  const storage = {
+    data,
+    getItemCalls: 0,
+    setItemCalls: 0,
+    removeItemCalls: 0,
+    throwOnGet: false,
+    throwOnSet: false,
+    getItem(key) {
+      storage.getItemCalls += 1;
+      if (storage.throwOnGet) {
+        throw new Error('storage unavailable');
+      }
+      return data.has(String(key)) ? data.get(String(key)) : null;
+    },
+    setItem(key, value) {
+      storage.setItemCalls += 1;
+      if (storage.throwOnSet) {
+        throw new Error('quota exceeded');
+      }
+      data.set(String(key), String(value));
+    },
+    removeItem(key) {
+      storage.removeItemCalls += 1;
+      data.delete(String(key));
+    },
+    clear() {
+      data.clear();
+    },
+    key(index) {
+      return Array.from(data.keys())[index] || null;
+    },
+    get length() {
+      return data.size;
+    }
+  };
+  return storage;
+}
+
+/** Minimal navigator.mediaSession: records handlers and can refuse an action. */
+class FakeMediaSession {
+  constructor() {
+    this.handlers = new Map();
+    this.metadata = null;
+    this.playbackState = 'none';
+    this.rejectActions = new Set();
+  }
+
+  setActionHandler(action, handler) {
+    const key = String(action);
+    if (this.rejectActions.has(key)) {
+      throw new TypeError('unsupported action: ' + key);
+    }
+    this.handlers.set(key, handler);
+  }
+
+  has(action) {
+    return this.handlers.has(String(action));
+  }
+
+  invoke(action) {
+    const handler = this.handlers.get(String(action));
+    if (!handler) {
+      throw new Error('no media session handler for ' + action);
+    }
+    return handler();
+  }
+}
+
+class FakeMediaMetadata {
+  constructor(init) {
+    const source = init || {};
+    this.title = source.title || '';
+    this.artist = source.artist || '';
+    this.album = source.album || '';
+    this.artwork = source.artwork || [];
+  }
+}
+
+/**
+ * createSandbox(options?) — a browser-ish vm context running js/app.js.
+ *   options.settings   stored settings object (or raw string) for localStorage
+ *   options.storage    'ok' (default) | 'none' (no localStorage global) |
+ *                      'throws' (every access throws, like Safari private mode)
+ *   options.mediaSession  true to expose navigator.mediaSession + MediaMetadata
+ *   options.rejectActions array of media session actions that throw on install
+ */
+function createSandbox(options = {}) {
   const doc = createDocument();
   const audios = [];
   const objectUrls = [];
@@ -494,6 +582,35 @@ function createSandbox() {
   box.PlayerCore = core;
   box.Audio = AudioStub;
   box.navigator = { userAgent: 'node-test' };
+
+  let storage = null;
+  const storageMode = options.storage === undefined ? 'ok' : options.storage;
+  if (storageMode !== 'none') {
+    storage = createFakeStorage();
+    if (options.settings !== undefined && options.settings !== null) {
+      // Seed exactly what a previous session would have written.
+      storage.data.set(
+        core.SETTINGS_KEY,
+        typeof options.settings === 'string' ? options.settings : JSON.stringify(options.settings)
+      );
+    }
+    if (storageMode === 'throws') {
+      storage.throwOnGet = true;
+      storage.throwOnSet = true;
+    }
+    box.localStorage = storage;
+  }
+
+  let mediaSession = null;
+  if (options.mediaSession) {
+    mediaSession = new FakeMediaSession();
+    for (const action of options.rejectActions || []) {
+      mediaSession.rejectActions.add(action);
+    }
+    box.navigator.mediaSession = mediaSession;
+    box.MediaMetadata = FakeMediaMetadata;
+  }
+
   box.URL = {
     createObjectURL(value) {
       const url = 'blob:test/' + (objectUrls.length + 1);
@@ -537,6 +654,8 @@ function createSandbox() {
     revoked,
     timers,
     consoleErrors,
+    storage,
+    mediaSession,
     app: box.window.MusicPlayerApp,
     byId: (id) => doc.getElementById(id),
     pendingTimers: () => Array.from(timers.values()).filter((timer) => !timer.cleared)
@@ -619,6 +738,16 @@ function setSlider(harness, id, value, type) {
 
 function tick() {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Dispatch a keydown on the document (where the shortcuts listen). `extra` can
+ * carry a target, modifier flags or `repeat`, exactly like a KeyboardEvent.
+ */
+function pressKey(harness, key, extra = {}) {
+  const event = Object.assign({ type: 'keydown', key }, extra);
+  harness.doc.dispatchEvent(event);
+  return event;
 }
 
 /* =========================================================================
@@ -2008,5 +2137,564 @@ test('js/app.js routes the transport through the queue and history helpers', () 
   assert.match(appSource, /function sanitizeShuffledOrder\(/, 'stale indices are discarded');
   assert.match(appSource, /byId\('shuffle'\)/);
   assert.match(appSource, /byId\('repeat'\)/);
+  assert.ok(!/type\s*=\s*['"]?module/i.test(appSource));
+});
+
+/* =========================================================================
+ * Settings persistence (localStorage, core.SETTINGS_KEY)
+ * ====================================================================== */
+
+test('settings: a first boot uses the defaults and writes nothing', () => {
+  const harness = createSandbox();
+
+  assert.equal(harness.app.state.volume, 1);
+  assert.equal(harness.app.state.muted, false);
+  assert.equal(harness.app.state.shuffle, false);
+  assert.equal(harness.app.state.repeatMode, 'off');
+  assert.equal(harness.app.isSettingsLoaded(), true, 'the restore ran at boot');
+  assert.equal(harness.storage.setItemCalls, 0, 'booting must not write defaults back');
+  assert.equal(harness.storage.data.size, 0);
+  assert.equal(harness.byId('status').textContent, '', 'restoring is silent');
+  assert.deepEqual(
+    Object.assign({}, harness.app.currentSettings()),
+    { volume: 1, muted: false, shuffle: false, repeatMode: 'off' }
+  );
+});
+
+test('settings: stored volume, mute, shuffle and repeat are restored at boot', () => {
+  const harness = createSandbox({
+    settings: { volume: 0.42, muted: true, shuffle: true, repeatMode: 'one' }
+  });
+
+  assert.deepEqual(
+    Object.assign({}, harness.app.currentSettings()),
+    { volume: 0.42, muted: true, shuffle: true, repeatMode: 'one' }
+  );
+
+  assert.equal(harness.byId('volume').value, '0.42');
+  assert.equal(harness.byId('mute').classList.contains('is-muted'), true);
+  assert.equal(harness.byId('mute').getAttribute('aria-pressed'), 'true');
+  assert.equal(harness.byId('mute').getAttribute('aria-label'), 'Unmute');
+  assert.equal(harness.byId('shuffle').classList.contains('is-active'), true);
+  assert.equal(harness.byId('shuffle').getAttribute('aria-pressed'), 'true');
+  assert.equal(harness.byId('repeat').getAttribute('data-repeat-mode'), 'one');
+  assert.equal(harness.byId('repeat').getAttribute('aria-label'), 'Repeat one');
+  assert.equal(harness.byId('repeat').classList.contains('is-repeat-one'), true);
+
+  assert.equal(harness.byId('status').textContent, '', 'a restore is silent');
+  assert.equal(harness.app.state.shuffledOrder.length, 0, 'an empty library has no order yet');
+  assert.equal(harness.audios.length, 0, 'nothing is created and nothing plays on boot');
+  assert.equal(harness.storage.setItemCalls, 0, 'reading never rewrites the values');
+
+  // The restored volume/mute reach the element as soon as it is created.
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.equal(audio.volume, 0.42);
+  assert.equal(audio.muted, true);
+
+  // ... and a restored shuffle flag fills the order on the first import.
+  assert.ok(isPermutationOfPositions(shuffledOrderOf(harness), 1));
+});
+
+test('settings: a restored shuffle flag survives an empty library and fills on import', () => {
+  const harness = createSandbox({ settings: { shuffle: true } });
+
+  assert.equal(harness.app.state.shuffle, true);
+  assert.deepEqual(shuffledOrderOf(harness), []);
+
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  assert.ok(isPermutationOfPositions(shuffledOrderOf(harness), 3));
+});
+
+test('settings: every change is written back through serializeSettings', () => {
+  const harness = createSandbox();
+
+  clickById(harness, 'shuffle'); // on
+  clickById(harness, 'repeat'); // all
+  clickById(harness, 'mute'); // muted
+  setSlider(harness, 'volume', 0.3); // volume > 0 clears mute
+
+  const raw = harness.storage.data.get(core.SETTINGS_KEY);
+  assert.ok(raw, 'the settings key is written');
+
+  const stored = JSON.parse(raw);
+  assert.deepEqual(stored, { volume: 0.3, muted: false, shuffle: true, repeatMode: 'all' });
+  assert.equal(raw, core.serializeSettings(stored), 'the payload is the helper\u2019s format');
+  assert.deepEqual(core.parseSettings(raw), stored, 'it parses back to the same values');
+  assert.ok(harness.storage.setItemCalls >= 4, 'every control wrote its own change');
+});
+
+test('settings: a reload restores exactly what was written (round trip)', () => {
+  const first = createSandbox();
+
+  clickById(first, 'repeat'); // all
+  clickById(first, 'repeat'); // one
+  clickById(first, 'shuffle'); // on
+  setSlider(first, 'volume', 0.65);
+  clickById(first, 'mute'); // muted
+
+  const raw = first.storage.data.get(core.SETTINGS_KEY);
+  const expected = { volume: 0.65, muted: true, shuffle: true, repeatMode: 'one' };
+  assert.deepEqual(JSON.parse(raw), expected);
+
+  const second = createSandbox({ settings: raw });
+
+  assert.deepEqual(Object.assign({}, second.app.currentSettings()), expected);
+  assert.equal(second.app.state.volume, 0.65);
+  assert.equal(second.app.state.muted, true);
+  assert.equal(second.app.state.shuffle, true);
+  assert.equal(second.app.state.repeatMode, 'one');
+  assert.equal(second.byId('volume').value, '0.65');
+});
+
+test('settings: corrupt or partial stored JSON falls back field by field', () => {
+  const broken = createSandbox({ settings: '{not json' });
+  assert.deepEqual(
+    Object.assign({}, broken.app.currentSettings()),
+    { volume: 1, muted: false, shuffle: false, repeatMode: 'off' }
+  );
+  assert.deepEqual(broken.consoleErrors, []);
+
+  const partial = createSandbox({ settings: '{"volume":"loud","repeatMode":"boss"}' });
+  assert.deepEqual(
+    Object.assign({}, partial.app.currentSettings()),
+    { volume: 1, muted: false, shuffle: false, repeatMode: 'off' }
+  );
+
+  const clamped = createSandbox({ settings: { volume: 4, muted: 'yes' } });
+  assert.equal(clamped.app.state.volume, 1, 'volume is clamped by parseSettings');
+  assert.equal(clamped.app.state.muted, false, 'only a real boolean mutes');
+});
+
+test('settings: a missing or throwing localStorage never breaks the player', () => {
+  const missing = createSandbox({ storage: 'none' });
+  assert.equal(missing.storage, null);
+  assert.equal(missing.app.state.volume, 1);
+  setSlider(missing, 'volume', 0.5);
+  clickById(missing, 'shuffle');
+  assert.equal(missing.app.state.volume, 0.5);
+  assert.equal(missing.app.state.shuffle, true);
+  assert.equal(missing.app.saveSettings(), false, 'nothing to save into');
+  assert.deepEqual(missing.consoleErrors, []);
+
+  const blocked = createSandbox({ storage: 'throws' });
+  assert.equal(blocked.app.state.volume, 1, 'an unreadable store falls back to the defaults');
+  clickById(blocked, 'shuffle');
+  clickById(blocked, 'mute');
+  setSlider(blocked, 'volume', 0.2);
+  assert.equal(blocked.app.state.shuffle, true, 'the session still works');
+  assert.equal(blocked.app.state.muted, false);
+  assert.equal(blocked.app.state.volume, 0.2);
+  assert.equal(blocked.app.saveSettings(), false);
+  assert.deepEqual(blocked.consoleErrors, []);
+  assert.match(blocked.byId('status').textContent, /Shuffle on/);
+});
+
+test('settings: applySettings/restoreSettings round-trip through the helpers', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  const before = harness.byId('status').textContent;
+
+  harness.app.applySettings({ volume: 0.1, muted: true, shuffle: true, repeatMode: 'all' });
+
+  assert.deepEqual(
+    Object.assign({}, harness.app.currentSettings()),
+    { volume: 0.1, muted: true, shuffle: true, repeatMode: 'all' }
+  );
+  assert.ok(isPermutationOfPositions(shuffledOrderOf(harness), 2));
+  assert.equal(harness.byId('status').textContent, before, 'applySettings is silent');
+
+  // restoreSettings() re-reads whatever is stored and re-applies it.
+  harness.storage.data.set(core.SETTINGS_KEY, '{bad json');
+  harness.app.restoreSettings();
+  assert.deepEqual(
+    Object.assign({}, harness.app.currentSettings()),
+    { volume: 1, muted: false, shuffle: false, repeatMode: 'off' }
+  );
+  assert.deepEqual(shuffledOrderOf(harness), [], 'shuffle off clears the order');
+});
+
+test('settings: clearStoredSettings removes the key and falls back to the defaults', () => {
+  const harness = createSandbox({
+    settings: { volume: 0.3, muted: true, shuffle: true, repeatMode: 'one' }
+  });
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  assert.ok(isPermutationOfPositions(shuffledOrderOf(harness), 2));
+  const status = harness.byId('status').textContent;
+
+  harness.app.clearStoredSettings();
+
+  assert.equal(harness.storage.data.has(core.SETTINGS_KEY), false, 'the settings key is removed');
+  assert.deepEqual(
+    Object.assign({}, harness.app.currentSettings()),
+    { volume: 1, muted: false, shuffle: false, repeatMode: 'off' }
+  );
+  assert.equal(harness.byId('volume').value, '1');
+  assert.equal(harness.byId('shuffle').classList.contains('is-active'), false);
+  assert.equal(harness.byId('repeat').getAttribute('data-repeat-mode'), 'off');
+  assert.deepEqual(shuffledOrderOf(harness), []);
+  assert.equal(harness.byId('status').textContent, status, 'clearing is silent');
+  assert.equal(harness.storage.setItemCalls, 0, 'the defaults are not written back');
+
+  // The next change persists again: the session keeps working after a reset.
+  setSlider(harness, 'volume', 0.4);
+  assert.equal(JSON.parse(harness.storage.data.get(core.SETTINGS_KEY)).volume, 0.4);
+});
+
+/* =========================================================================
+ * Media Session
+ * ====================================================================== */
+
+test('media session: play/pause/previous/next handlers are registered', () => {
+  const harness = createSandbox({ mediaSession: true });
+  const session = harness.mediaSession;
+
+  for (const action of ['play', 'pause', 'previoustrack', 'nexttrack']) {
+    assert.equal(session.has(action), true, action + ' handler should be registered');
+  }
+  assert.equal(session.metadata, null, 'nothing playing yet');
+  assert.equal(session.playbackState, 'none');
+
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  session.invoke('play');
+  assert.equal(harness.app.state.currentIndex, 0, 'play with nothing selected starts at the top');
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
+  assert.equal(harness.app.state.isPlaying, true);
+  assert.equal(session.playbackState, 'playing');
+
+  session.invoke('pause');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(primaryAudio(harness).paused, true);
+  assert.equal(session.playbackState, 'paused');
+
+  session.invoke('play');
+  assert.equal(harness.app.state.isPlaying, true);
+  assert.equal(harness.app.state.currentIndex, 0, 'play resumes instead of restarting');
+
+  session.invoke('nexttrack');
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
+
+  session.invoke('previoustrack');
+  assert.equal(harness.app.state.currentIndex, 0, 'previous is history-aware');
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
+});
+
+test('media session: metadata follows the current track', () => {
+  const harness = createSandbox({ mediaSession: true });
+  selectFiles(harness, [makeFile('01 - Daft Punk - One More Time.mp3', 'audio/mpeg')]);
+
+  clickRow(harness, 0);
+
+  const metadata = harness.mediaSession.metadata;
+  assert.ok(metadata, 'metadata is set for the playing track');
+  assert.equal(metadata.title, 'One More Time');
+  assert.equal(metadata.artist, 'Daft Punk');
+  assert.equal(metadata.album, '', 'v1 has no album tags');
+  assert.equal(harness.mediaSession.playbackState, 'playing');
+
+  clickById(harness, 'play-pause');
+  assert.equal(harness.mediaSession.playbackState, 'paused');
+
+  clickById(harness, 'next'); // nothing after: still the same track
+  assert.equal(harness.mediaSession.metadata.title, 'One More Time');
+});
+
+test('media session: artwork is forwarded once a cover exists', () => {
+  const harness = createSandbox({ mediaSession: true });
+  selectFiles(harness, [makeFile('01 - Daft Punk - One More Time.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.deepEqual(harness.mediaSession.metadata.artwork, [], 'no cover yet');
+
+  // T10 fills coverUrl and re-publishes the metadata through this hook.
+  harness.app.state.tracks[0].coverUrl = 'blob:cover-1';
+  harness.app.updateMediaSessionMetadata(harness.app.state.tracks[0]);
+
+  const artwork = Array.from(harness.mediaSession.metadata.artwork).map((entry) => ({
+    src: entry.src,
+    sizes: entry.sizes
+  }));
+  assert.deepEqual(artwork, [{ src: 'blob:cover-1', sizes: '512x512' }]);
+  assert.equal(harness.mediaSession.metadata.title, 'One More Time');
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('media session: an action the browser refuses is skipped, not fatal', () => {
+  const harness = createSandbox({ mediaSession: true, rejectActions: ['previoustrack'] });
+
+  assert.equal(harness.mediaSession.has('previoustrack'), false, 'the refused action is skipped');
+  for (const action of ['play', 'pause', 'nexttrack']) {
+    assert.equal(harness.mediaSession.has(action), true);
+  }
+  assert.deepEqual(harness.consoleErrors, []);
+  assert.ok(harness.app.initMediaSession() > 0, 'init reports the installed handlers');
+});
+
+test('media session: a browser without the API keeps working', () => {
+  const harness = createSandbox();
+  assert.equal(harness.mediaSession, null);
+
+  assert.equal(harness.app.initMediaSession(), 0);
+  harness.app.updateMediaSessionMetadata({ title: 'x', artist: 'y' }); // no throw
+  harness.app.updateMediaSessionPlaybackState(); // no throw
+  assert.deepEqual(harness.consoleErrors, []);
+
+  const tracks = importTracks(harness, ['a.mp3']);
+  clickRow(harness, 0);
+  assert.equal(primaryAudio(harness).src, tracks[0].url, 'playback is unaffected');
+});
+
+/* =========================================================================
+ * Keyboard shortcuts
+ * ====================================================================== */
+
+test('keyboard: Space toggles play/pause and swallows the page scroll', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  const start = pressKey(harness, ' ');
+  assert.equal(start.defaultPrevented, true);
+  assert.equal(harness.app.state.currentIndex, 0, 'space starts from the top');
+  assert.equal(harness.app.state.isPlaying, true);
+
+  const pause = pressKey(harness, ' ');
+  assert.equal(pause.defaultPrevented, true);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(primaryAudio(harness).paused, true);
+
+  pressKey(harness, 'Spacebar'); // legacy key name
+  assert.equal(harness.app.state.isPlaying, true);
+});
+
+test('keyboard: ArrowLeft/ArrowRight seek by five seconds and clamp', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  audio.duration = 100;
+  audio.emit('loadedmetadata');
+  audio.currentTime = 30;
+
+  const forward = pressKey(harness, 'ArrowRight');
+  assert.equal(forward.defaultPrevented, true);
+  assert.equal(audio.currentTime, 35);
+  assert.equal(harness.byId('current-time').textContent, '0:35');
+  assert.equal(harness.byId('seek').value, '35');
+
+  pressKey(harness, 'ArrowLeft');
+  assert.equal(audio.currentTime, 30);
+
+  audio.currentTime = 2;
+  pressKey(harness, 'ArrowLeft');
+  assert.equal(audio.currentTime, 0, 'never goes negative');
+
+  audio.currentTime = 98;
+  pressKey(harness, 'ArrowRight');
+  assert.equal(audio.currentTime, 100, 'never past the duration');
+});
+
+test('keyboard: seeking without an element or a duration is a safe no-op', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  pressKey(harness, 'ArrowRight');
+  assert.equal(primaryAudio(harness), null, 'no primary element is created by a seek key');
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  pressKey(harness, 'ArrowRight'); // duration still unknown
+  assert.equal(audio.currentTime, 0);
+  assert.equal(harness.app.seekBy(5), false);
+  assert.equal(harness.app.seekBy(-5), false);
+});
+
+test('keyboard: ArrowUp/ArrowDown nudge the volume, unmute and persist', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  setSlider(harness, 'volume', 0.5);
+
+  pressKey(harness, 'ArrowUp');
+  assert.equal(harness.app.state.volume, 0.55);
+  assert.equal(audio.volume, 0.55);
+  assert.equal(harness.byId('volume').value, '0.55');
+
+  pressKey(harness, 'ArrowDown');
+  assert.equal(harness.app.state.volume, 0.5);
+  assert.equal(audio.volume, 0.5);
+
+  clickById(harness, 'mute');
+  assert.equal(audio.muted, true);
+  pressKey(harness, 'ArrowUp');
+  assert.equal(harness.app.state.muted, false, 'a volume key unmutes');
+  assert.equal(audio.muted, false);
+
+  setSlider(harness, 'volume', 1);
+  pressKey(harness, 'ArrowUp');
+  assert.equal(harness.app.state.volume, 1, 'clamped at 1');
+  assert.equal(harness.byId('volume').value, '1');
+
+  setSlider(harness, 'volume', 0);
+  pressKey(harness, 'ArrowDown');
+  assert.equal(harness.app.state.volume, 0, 'clamped at 0');
+
+  const stored = JSON.parse(harness.storage.data.get(core.SETTINGS_KEY));
+  assert.equal(stored.volume, 0);
+});
+
+test('keyboard: M, S and R toggle mute, shuffle and repeat and persist', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  pressKey(harness, 'm');
+  assert.equal(harness.app.state.muted, true);
+  assert.equal(harness.byId('mute').getAttribute('aria-pressed'), 'true');
+  pressKey(harness, 'm');
+  assert.equal(harness.app.state.muted, false);
+
+  pressKey(harness, 's');
+  assert.equal(harness.app.state.shuffle, true);
+  pressKey(harness, 's');
+  assert.equal(harness.app.state.shuffle, false);
+
+  pressKey(harness, 'r');
+  assert.equal(harness.app.state.repeatMode, 'all');
+  pressKey(harness, 'R');
+  assert.equal(harness.app.state.repeatMode, 'one', 'upper case works too');
+  pressKey(harness, 'r');
+  assert.equal(harness.app.state.repeatMode, 'off');
+
+  const stored = JSON.parse(harness.storage.data.get(core.SETTINGS_KEY));
+  assert.deepEqual(stored, { volume: 1, muted: false, shuffle: false, repeatMode: 'off' });
+});
+
+test('keyboard: N and P move through the playlist', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+
+  pressKey(harness, 'n');
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
+
+  pressKey(harness, 'p');
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
+});
+
+test('keyboard: focused form controls keep their own keys', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  audio.duration = 100;
+  audio.emit('loadedmetadata');
+  audio.currentTime = 40;
+  setSlider(harness, 'volume', 0.4);
+
+  const search = harness.byId('search');
+  const seek = harness.byId('seek');
+  const volume = harness.byId('volume');
+  const playPause = harness.byId('play-pause');
+  const textarea = harness.doc.createElement('textarea');
+  const select = harness.doc.createElement('select');
+  const nested = harness.doc.createElement('svg');
+  playPause.appendChild(nested);
+
+  const cases = [
+    [search, ' '],
+    [search, 'ArrowRight'],
+    [search, 's'],
+    [seek, 'ArrowRight'],
+    [volume, 'ArrowDown'],
+    [playPause, ' '],
+    [nested, 'm'],
+    [textarea, 'r'],
+    [select, 'n']
+  ];
+  for (const [target, key] of cases) {
+    const event = pressKey(harness, key, { target });
+    assert.equal(event.defaultPrevented, false, `${key} on <${target.localName}> must not be hijacked`);
+  }
+
+  assert.equal(harness.app.state.isPlaying, true, 'play state untouched');
+  assert.equal(harness.app.state.muted, false);
+  assert.equal(harness.app.state.shuffle, false);
+  assert.equal(harness.app.state.repeatMode, 'off');
+  assert.equal(harness.app.state.volume, 0.4);
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(audio.currentTime, 40, 'the arrow keys belong to the range input');
+});
+
+test('keyboard: chords, auto-repeat and unrelated keys are ignored', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  audio.duration = 100;
+  audio.emit('loadedmetadata');
+  audio.currentTime = 10;
+
+  for (const modifiers of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    const event = pressKey(harness, 'ArrowRight', modifiers);
+    assert.equal(event.defaultPrevented, false, 'chords belong to the browser');
+  }
+  assert.equal(audio.currentTime, 10, 'a chorded arrow never seeks');
+  assert.equal(harness.app.state.isPlaying, true);
+
+  assert.equal(pressKey(harness, 'x').defaultPrevented, false);
+  assert.equal(pressKey(harness, 'Enter').defaultPrevented, false);
+  assert.equal(pressKey(harness, 'Escape').defaultPrevented, false);
+  assert.equal(harness.app.state.shuffle, false);
+
+  assert.equal(pressKey(harness, 's', { repeat: true }).defaultPrevented, false);
+  assert.equal(harness.app.state.shuffle, false, 'a held S must not flip shuffle repeatedly');
+  assert.equal(pressKey(harness, 'm', { repeat: true }).defaultPrevented, false);
+  assert.equal(harness.app.state.muted, false);
+
+  // Seeking and volume are the actions that may repeat while a key is held.
+  const held = pressKey(harness, 'ArrowRight', { repeat: true });
+  assert.equal(held.defaultPrevented, true);
+  assert.equal(audio.currentTime, 15);
+  pressKey(harness, 'ArrowDown', { repeat: true });
+  assert.equal(harness.app.state.volume, 0.95);
+});
+
+test('keyboard: an unhandled action is reported as not run', () => {
+  const harness = createSandbox();
+
+  assert.equal(harness.app.runShortcutAction('no-such-action'), false);
+  assert.equal(harness.app.runShortcutAction('next'), false, 'nothing to play yet');
+  assert.match(harness.byId('status').textContent, /Nothing to play yet/);
+});
+
+/* =========================================================================
+ * Static contract for settings/Media Session/keyboard wiring
+ * ====================================================================== */
+
+test('js/app.js persists settings, wires Media Session and keyboard shortcuts', () => {
+  assert.match(appSource, /core\.SETTINGS_KEY/, 'the documented settings key is used');
+  assert.match(appSource, /core\.parseSettings\(/, 'reads go through parseSettings');
+  assert.match(appSource, /core\.serializeSettings\(/, 'writes go through serializeSettings');
+  assert.match(appSource, /localStorage/, 'settings live in localStorage');
+  assert.match(appSource, /function saveSettings\(/);
+  assert.ok((appSource.match(/saveSettings\(\);/g) || []).length >= 4,
+    'volume, mute, shuffle and repeat all persist their change');
+
+  assert.match(appSource, /navigator\.mediaSession/, 'Media Session is used when available');
+  assert.match(appSource, /setActionHandler\(/, 'the transport handlers are registered');
+  assert.match(appSource, /new MediaMetadata\(/, 'metadata is set for the current track');
+  for (const action of ['play', 'pause', 'previoustrack', 'nexttrack']) {
+    assert.match(appSource, new RegExp(action + ':'), 'a ' + action + ' handler exists');
+  }
+
+  assert.match(appSource, /core\.mapKeyToAction\(/, 'keydown goes through mapKeyToAction');
+  assert.match(appSource, /addEventListener\('keydown', onShortcutKeydown\)/);
+  assert.match(appSource, /function isShortcutBlocked\(/, 'focused form controls are not hijacked');
   assert.ok(!/type\s*=\s*['"]?module/i.test(appSource));
 });

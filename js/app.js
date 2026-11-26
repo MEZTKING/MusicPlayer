@@ -13,8 +13,10 @@
  *     buttons, live seek scrubbing, volume and mute
  *   - shuffle and repeat, plus the in-memory play queue (upNext) and history
  *     that the transport drains before it falls back to the playlist order
- * Later tasks add persistence, Media Session/keyboard, cover art, .m3u, the
- * queue panel UI and the crossfade.
+ *   - settings persistence in localStorage (volume, mute, shuffle, repeat)
+ *   - best-effort Media Session integration and document keyboard shortcuts
+ * Later tasks add the IndexedDB library, cover art, .m3u, the queue panel UI
+ * and the crossfade.
  */
 (function () {
   'use strict';
@@ -64,6 +66,12 @@
 
   var SHUFFLE_ON = 'Shuffle on.';
   var SHUFFLE_OFF = 'Shuffle off.';
+
+  /** ArrowLeft/ArrowRight jump this many seconds (see mapKeyToAction). */
+  var SEEK_STEP_SECONDS = 5;
+
+  /** ArrowUp/ArrowDown change the volume by this much. */
+  var VOLUME_KEY_STEP = 0.05;
 
   /* --- State ------------------------------------------------------------ */
 
@@ -586,6 +594,7 @@
     state.shuffle = on === true;
     rebuildShuffledOrder();
     syncShuffleUi();
+    saveSettings();
     if (!options || options.silent !== true) {
       setStatus(state.shuffle ? SHUFFLE_ON : SHUFFLE_OFF, false);
     }
@@ -600,6 +609,7 @@
   function setRepeatMode(mode, options) {
     state.repeatMode = normaliseRepeatMode(mode);
     syncRepeatUi();
+    saveSettings();
     if (!options || options.silent !== true) {
       setStatus(REPEAT_STATUS[state.repeatMode], false);
     }
@@ -1003,6 +1013,7 @@
     if (refs.nowArtist) {
       refs.nowArtist.textContent = track ? displayArtist(track) : NO_ARTIST;
     }
+    updateMediaSessionMetadata(track);
     updateCoverArt(track);
   }
 
@@ -1067,6 +1078,8 @@
   }
 
   function updatePlayStateUi() {
+    // The OS/lock-screen play state follows the element, not the other way round.
+    updateMediaSessionPlaybackState();
     var button = refs.playPause;
     if (!button) {
       return;
@@ -1202,6 +1215,7 @@
     }
     applyVolume();
     syncVolumeUi();
+    saveSettings();
   }
 
   function syncVolumeUi() {
@@ -1224,6 +1238,135 @@
     state.muted = !state.muted;
     applyVolume();
     syncVolumeUi();
+    saveSettings();
+  }
+
+  /* --- Settings persistence (localStorage) ------------------------------ */
+
+  // The persisted object is the one the pure helpers agree on:
+  // {volume, muted, shuffle, repeatMode} at core.SETTINGS_KEY. Reading and
+  // writing are both best effort — private mode, a full quota and a disabled
+  // storage area must never break playback, so every access is guarded and the
+  // session simply keeps its in-memory values.
+
+  /**
+   * False until the stored values have been applied. Nothing is written back
+   * before that, so booting with no stored settings does not create them (and a
+   * failed read is never turned into a "reset" write).
+   */
+  var settingsLoaded = false;
+
+  /** The localStorage object, or null when it cannot be touched at all. */
+  function settingsStorage() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) {
+        return null;
+      }
+      // Safari's private mode throws on property access, not just on write.
+      return localStorage;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** The settings currently in effect, normalised by core.parseSettings. */
+  function currentSettings() {
+    return core.parseSettings({
+      volume: state.volume,
+      muted: state.muted,
+      shuffle: state.shuffle,
+      repeatMode: state.repeatMode
+    });
+  }
+
+  /** readStoredSettings() -> {volume, muted, shuffle, repeatMode} (defaults on junk). */
+  function readStoredSettings() {
+    var storage = settingsStorage();
+    if (!storage) {
+      return core.parseSettings(null);
+    }
+    var raw = null;
+    try {
+      raw = storage.getItem(core.SETTINGS_KEY);
+    } catch (error) {
+      raw = null; // unreadable storage: fall back to the defaults
+    }
+    return core.parseSettings(raw);
+  }
+
+  /**
+   * saveSettings() — persist the current values. Returns true when the write
+   * went through. Silently does nothing before the restore ran (the in-memory
+   * defaults are not worth writing) and when storage is unavailable.
+   */
+  function saveSettings() {
+    if (!settingsLoaded) {
+      return false;
+    }
+    var storage = settingsStorage();
+    if (!storage) {
+      return false;
+    }
+    try {
+      storage.setItem(core.SETTINGS_KEY, core.serializeSettings(currentSettings()));
+      return true;
+    } catch (error) {
+      return false; // quota exceeded or storage disabled: keep playing
+    }
+  }
+
+  /**
+   * applySettings(settings) — push a normalised settings object into the state
+   * and onto the controls. Silent on purpose: restoring must not overwrite the
+   * #status line with "Shuffle on." notices. Shuffle goes through setShuffle()
+   * so a restored flag on an empty library keeps the flag and leaves the order
+   * empty until the library is imported or loaded.
+   */
+  function applySettings(settings) {
+    var parsed = core.parseSettings(settings);
+    state.volume = parsed.volume;
+    state.muted = parsed.muted;
+    applyVolume(); // no-op until the audio element exists
+    syncVolumeUi();
+    setShuffle(parsed.shuffle, { silent: true });
+    setRepeatMode(parsed.repeatMode, { silent: true });
+    return currentSettings();
+  }
+
+  /**
+   * restoreSettings() — called once, after the controls are wired, so the
+   * persisted values reach the elements the user is about to touch.
+   */
+  function restoreSettings() {
+    var settings = applySettings(readStoredSettings());
+    settingsLoaded = true;
+    return settings;
+  }
+
+  /**
+   * clearStoredSettings() — drop the persisted values and fall back to the
+   * defaults. #clear-site-data (T9) uses it; the defaults are deliberately not
+   * written back, so a cleared site stays cleared until the user changes
+   * something, and the very next change persists again.
+   */
+  function clearStoredSettings() {
+    var storage = settingsStorage();
+    if (storage) {
+      try {
+        storage.removeItem(core.SETTINGS_KEY);
+      } catch (error) {
+        /* the values are reset in memory either way */
+      }
+    }
+    var wasLoaded = settingsLoaded;
+    settingsLoaded = false; // applying the defaults must not persist them
+    applySettings(core.parseSettings(null));
+    settingsLoaded = wasLoaded;
+    return currentSettings();
+  }
+
+  function initSettings() {
+    restoreSettings();
   }
 
   /* --- Audio element events (only the active element drives the UI) ------ */
@@ -1661,6 +1804,240 @@
     document.addEventListener('keydown', onDocumentKeydown);
   }
 
+  /* --- Media Session (best effort, optional) ---------------------------- */
+
+  // The OS / lock-screen / headset controls. Everything here is optional: a
+  // browser without navigator.mediaSession (or with a partial implementation
+  // that refuses an action) simply keeps working, so every call is guarded and
+  // every failure is swallowed.
+
+  function mediaSession() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator) {
+        return null;
+      }
+      var session = navigator.mediaSession;
+      return session && typeof session === 'object' ? session : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** setActionHandler with the "unsupported action" rejection handled. */
+  function setMediaSessionHandler(session, action, handler) {
+    if (!session || typeof session.setActionHandler !== 'function') {
+      return false;
+    }
+    try {
+      session.setActionHandler(action, handler);
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  /**
+   * updateMediaSessionMetadata(track) — the current track for the lock screen.
+   * `album` is empty because v1 does not read album tags.
+   */
+  function updateMediaSessionMetadata(track) {
+    var session = mediaSession();
+    if (!session) {
+      return;
+    }
+    try {
+      if (!track) {
+        session.metadata = null;
+        return;
+      }
+      if (typeof MediaMetadata !== 'function') {
+        return; // mediaSession without the metadata constructor
+      }
+      var data = {
+        title: displayTitle(track),
+        artist: track.artist || '',
+        album: ''
+      };
+      // Artwork is optional: T10 fills track.coverUrl and only has to call this
+      // function again, so the lock screen picks the cover up for free.
+      if (track.coverUrl) {
+        data.artwork = [{ src: track.coverUrl, sizes: '512x512' }];
+      }
+      session.metadata = new MediaMetadata(data);
+    } catch (error) {
+      /* metadata is a nicety, never a requirement */
+    }
+  }
+
+  /** Keep the OS play/pause button in step with the element. */
+  function updateMediaSessionPlaybackState() {
+    var session = mediaSession();
+    if (!session) {
+      return;
+    }
+    try {
+      session.playbackState = state.isPlaying ? 'playing' : (currentTrack() ? 'paused' : 'none');
+    } catch (error) {
+      /* read-only in some implementations */
+    }
+  }
+
+  /**
+   * initMediaSession() — register play/pause/previous/next once at boot.
+   * Returns the number of handlers that were installed (0 when unsupported).
+   */
+  function initMediaSession() {
+    var session = mediaSession();
+    if (!session || typeof session.setActionHandler !== 'function') {
+      return 0;
+    }
+
+    var handlers = {
+      play: function () {
+        if (!currentTrack()) {
+          startPlayback();
+          return;
+        }
+        playAudio(getCurrentAudio());
+      },
+      pause: function () {
+        pausePlayback();
+      },
+      previoustrack: function () {
+        goToPrevious();
+      },
+      nexttrack: function () {
+        goToNext(true);
+      }
+    };
+
+    var installed = 0;
+    var actions = Object.keys(handlers);
+    for (var i = 0; i < actions.length; i += 1) {
+      if (setMediaSessionHandler(session, actions[i], handlers[actions[i]])) {
+        installed += 1;
+      }
+    }
+
+    // Start from a clean slate: nothing is playing on load.
+    updateMediaSessionMetadata(currentTrack());
+    updateMediaSessionPlaybackState();
+    return installed;
+  }
+
+  /* --- Keyboard shortcuts ----------------------------------------------- */
+
+  /**
+   * Targets whose keydown must never reach the player: the core helper already
+   * ignores form controls and contenteditable regions, and this second check
+   * also covers a target nested inside one (an <svg> inside a button).
+   */
+  function isShortcutBlocked(target) {
+    if (!target || typeof target.closest !== 'function') {
+      return false;
+    }
+    return !!target.closest('input, textarea, select, button, [contenteditable]');
+  }
+
+  /** Seek by `delta` seconds from the current position (keyboard arrows). */
+  function seekBy(delta) {
+    var audio = currentAudio;
+    if (!audio) {
+      return false;
+    }
+    var duration = knownDuration(audio);
+    if (!(duration > 0)) {
+      return false; // nothing to seek within (unknown duration, no metadata)
+    }
+    var target = numberOr(audio.currentTime, 0) + numberOr(delta, 0);
+    if (target < 0) {
+      target = 0;
+    } else if (target > duration) {
+      target = duration;
+    }
+    try {
+      audio.currentTime = target;
+    } catch (error) {
+      return false;
+    }
+    syncSeekUi(audio);
+    return true;
+  }
+
+  /** Raise/lower the volume from the keyboard (ArrowUp/ArrowDown). */
+  function nudgeVolume(delta) {
+    state.volume = core.clampVolume(state.volume + numberOr(delta, 0), state.volume);
+    if (state.volume > 0) {
+      state.muted = false; // same rule as the slider: volume > 0 is audible
+    }
+    applyVolume();
+    syncVolumeUi();
+    saveSettings();
+    return true;
+  }
+
+  /**
+   * runShortcutAction(action) — one place that turns a mapKeyToAction() result
+   * into a real transport/media command. Returns whether anything ran.
+   */
+  function runShortcutAction(action) {
+    switch (action) {
+      case 'play-pause':
+        togglePlayPause();
+        return true;
+      case 'next':
+        return goToNext(true);
+      case 'prev':
+        return goToPrevious();
+      case 'seek-forward':
+        return seekBy(SEEK_STEP_SECONDS);
+      case 'seek-backward':
+        return seekBy(-SEEK_STEP_SECONDS);
+      case 'volume-up':
+        return nudgeVolume(VOLUME_KEY_STEP);
+      case 'volume-down':
+        return nudgeVolume(-VOLUME_KEY_STEP);
+      case 'mute':
+        toggleMute();
+        return true;
+      case 'shuffle':
+        toggleShuffle();
+        return true;
+      case 'repeat':
+        cycleRepeatMode();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Document-level shortcuts. The mapping (and the decision to ignore form
+   * controls, modifier chords and auto-repeat) lives in core.mapKeyToAction so
+   * it is unit tested; this handler only performs the resulting action.
+   */
+  function onShortcutKeydown(event) {
+    if (!event || event.defaultPrevented === true) {
+      return;
+    }
+    if (isShortcutBlocked(event.target)) {
+      return;
+    }
+    var action = core.mapKeyToAction(event);
+    if (!action) {
+      return;
+    }
+    // Space and the arrows scroll the page when nobody handles them.
+    if (typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+    runShortcutAction(action);
+  }
+
+  function initKeyboard() {
+    document.addEventListener('keydown', onShortcutKeydown);
+  }
+
   /* --- Boot ------------------------------------------------------------- */
 
   function cacheRefs() {
@@ -1710,6 +2087,17 @@
    *     a safety net rather than the only defence against stale indices.
    *   - state.upNext / state.history are plain arrays of track ids; T12 renders
    *     them, enqueueUpNext() feeds the queue and the transport drains it.
+   *
+   * Settings/persistence hooks:
+   *   - saveSettings() is called by every control that changes a persisted value
+   *     (volume, mute, shuffle, repeat). It is a no-op until restoreSettings()
+   *     ran, so booting never writes defaults back.
+   *   - T9 (IndexedDB load) must call rebuildShuffledOrder() after restoring the
+   *     library: a persisted shuffle=true starts with an empty order.
+   *   - #clear-site-data (T9) calls clearStoredSettings(): it removes the key
+   *     and resets the controls to the defaults without writing them back.
+   *   - Media Session artwork comes from track.coverUrl, so T10 only has to
+   *     call updateMediaSessionMetadata(track) once a cover has been extracted.
    */
   var appApi = {
     state: state,
@@ -1756,7 +2144,26 @@
     playFromUpNext: playFromUpNext,
     playFromHistory: playFromHistory,
     advanceToNext: advanceToNext,
-    trackById: trackById
+    trackById: trackById,
+    // settings persistence
+    readStoredSettings: readStoredSettings,
+    currentSettings: currentSettings,
+    applySettings: applySettings,
+    restoreSettings: restoreSettings,
+    saveSettings: saveSettings,
+    clearStoredSettings: clearStoredSettings,
+    isSettingsLoaded: function () {
+      return settingsLoaded;
+    },
+    // media session
+    initMediaSession: initMediaSession,
+    updateMediaSessionMetadata: updateMediaSessionMetadata,
+    updateMediaSessionPlaybackState: updateMediaSessionPlaybackState,
+    // keyboard shortcuts
+    onShortcutKeydown: onShortcutKeydown,
+    runShortcutAction: runShortcutAction,
+    seekBy: seekBy,
+    nudgeVolume: nudgeVolume
   };
 
   function init() {
@@ -1765,6 +2172,12 @@
     initQueuePanel();
     initPlayback();
     initShuffleRepeat();
+    // Settings land after the controls exist (so a restored volume/mute/shuffle/
+    // repeat reaches the elements) and before the library is loaded (so the
+    // restored shuffle flag is already on when the first tracks arrive).
+    initSettings();
+    initKeyboard();
+    initMediaSession();
     initImport();
     renderPlaylist();
     if (typeof window !== 'undefined') {
