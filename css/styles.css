@@ -1,22 +1,22 @@
 /* ==========================================================================
-   Music Player — Record Shop Sleeve
-   Warm paper / ink palette, Fraunces display type and Instrument Sans UI type.
+   Music Player — "Record Shop Sleeve"
 
-   Every colour, font and corner comes from design/tokens.css, which is linked
-   first in index.html. This file only *aliases* those tokens onto the custom
-   property names the app has always used (--bg, --accent, --danger, --focus…)
-   and adds layout values the design system does not define (gaps, sizes).
-   Both themes therefore come straight from the token file:
-   @media (prefers-color-scheme: dark) lives there, nothing here to override.
+   Warm paper and ink, one vermilion accent, one 4px corner, and the sleeve +
+   vinyl signature on the cover art. Every colour, typeface and corner comes
+   from design/tokens.css (linked first in index.html); this sheet only aliases
+   those tokens onto the custom property names the app has always used
+   (--bg, --accent, --danger, --focus…) and adds the layout values a design
+   system does not need to know about (gaps, control sizes, breakpoints).
+   Both themes come straight from the token file, so there is nothing to
+   override here — the palette simply follows prefers-color-scheme.
    ========================================================================== */
 
 :root {
   color-scheme: light dark;
 
-  /* Type. --font-display (Fraunces) and --font-body (Instrument Sans) are
-     declared in design/tokens.css; --font-sans is the body stack the app uses. */
+  /* Type. The families (including the tabular stack) are declared in
+     design/tokens.css; --font-sans is the body stack the app styles against. */
   --font-sans: var(--font-body);
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
   /* Palette aliases (warm paper in light, warm ink in dark). */
   --bg: var(--color-background);
@@ -33,15 +33,20 @@
   --danger-soft: var(--color-danger-soft);
   --focus: var(--color-focus);
 
-  /* Corners. The design allows one 4px radius (--radius in design/tokens.css)
-     and nothing rounds further except the vinyl disc, which draws its own
-     circle — so there are no pills in this look. */
+  /* Corners. The look allows one 4px radius (--radius in design/tokens.css);
+     nothing rounds further except the vinyl disc, which draws its own circle.
+     There are no pills in this look. */
   --radius-sm: max(0px, calc(var(--radius) - 2px));
   --radius-pill: var(--radius);
 
+  /* Layout values the tokens do not define. */
   --gap: 12px;
   --player-height: 132px;
+  --surface-gap: 14px;
   --transition: 160ms ease;
+  /* Slow and gentle, in the spirit of the design's motion note. */
+  --transition-row: 200ms ease;
+  --disc-spin-duration: 7s;
 }
 
 /* --------------------------------------------------------------------------
@@ -71,16 +76,18 @@ body {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
 }
 
 h1,
 h2,
 h3 {
   margin: 0;
-  /* Display type: Fraunces for headings and display copy; everything else
-     (buttons, inputs, rows, queue entries) inherits Instrument Sans from body. */
+  /* Display type: the serif face for headings and display copy. Everything
+     else (buttons, inputs, rows, queue entries) inherits the UI face. */
   font-family: var(--font-display);
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 p {
@@ -90,6 +97,11 @@ p {
 button {
   font: inherit;
   color: inherit;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text);
 }
 
 :focus-visible {
@@ -118,7 +130,7 @@ button {
 }
 
 /* --------------------------------------------------------------------------
-   Buttons
+   Buttons — paper cards with a hairline edge and one 4px corner
    -------------------------------------------------------------------------- */
 
 .button {
@@ -127,13 +139,15 @@ button {
   justify-content: center;
   gap: 6px;
   min-height: 34px;
-  padding: 6px 12px;
+  padding: 7px 13px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
+  font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 500;
+  letter-spacing: 0.005em;
   text-decoration: none;
   cursor: pointer;
   transition: background var(--transition), border-color var(--transition),
@@ -144,6 +158,7 @@ button {
 
 .button:hover {
   background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--border) 70%, var(--text));
 }
 
 .button:active {
@@ -163,6 +178,7 @@ button {
 
 .button.ghost-danger:hover {
   background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 60%, var(--border));
 }
 
 .button.danger {
@@ -192,7 +208,7 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 /* --------------------------------------------------------------------------
-   Header
+   Header — a paper band above the crate
    -------------------------------------------------------------------------- */
 
 .app-header {
@@ -210,8 +226,10 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .app-title {
-  font-size: 17px;
-  letter-spacing: -0.01em;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.1;
   margin-right: auto;
 }
 
@@ -229,25 +247,32 @@ input.visually-hidden:focus-visible + label.button {
 .search-input {
   width: 100%;
   min-height: 34px;
-  padding: 6px 12px;
+  padding: 7px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: var(--bg);
   color: var(--text);
-  font: inherit;
+  font-family: var(--font-sans);
   font-size: 13px;
   -webkit-appearance: none;
   appearance: none;
+  transition: border-color var(--transition), background var(--transition);
 }
 
 .search-input::placeholder {
   color: var(--text-muted);
+  font-style: normal;
+}
+
+.search-input:hover {
+  border-color: color-mix(in srgb, var(--border) 70%, var(--text));
 }
 
 .search-input:focus {
+  background: var(--surface);
   border-color: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 
 /* --------------------------------------------------------------------------
@@ -286,27 +311,32 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .toolbar-label {
-  font-size: 11px;
+  font-family: var(--font-sans);
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--text-muted);
-  margin-right: 2px;
+  margin-right: 4px;
 }
 
 .toolbar-spacer {
   flex: 1 1 auto;
 }
 
+/* Column headers: small caps, a hairline when active, an arrow from CSS. */
 .sort-button {
   min-height: 28px;
-  padding: 4px 10px;
+  padding: 4px 9px;
   border: 1px solid transparent;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 11px;
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   cursor: pointer;
   transition: background var(--transition), color var(--transition),
     border-color var(--transition);
@@ -331,6 +361,10 @@ input.visually-hidden:focus-visible + label.button {
   content: " \2193";
 }
 
+.sort-button.is-active[data-direction]::after {
+  font-weight: 700;
+}
+
 .playlist-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -346,29 +380,46 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .empty-state {
-  padding: 32px 20px;
+  padding: 40px 20px;
   text-align: center;
   color: var(--text-muted);
   font-family: var(--font-display);
-  font-size: 14px;
+  font-size: 15px;
+  font-style: italic;
   font-weight: 400;
+}
+
+.empty-state::before {
+  content: "\266B";
+  display: block;
+  margin-bottom: 10px;
+  color: var(--accent);
+  font-size: 22px;
+  font-style: normal;
+  line-height: 1;
 }
 
 .empty-state strong {
   color: var(--text);
+  font-style: normal;
+  font-weight: 600;
 }
 
 /* --------------------------------------------------------------------------
    Playlist rows
+   Hairline dividers like crate slots; the playing row gets the vermilion
+   left edge and an italic serif number (the look's signature detail).
    -------------------------------------------------------------------------- */
 
 .track-row {
+  position: relative;
   display: grid;
-  grid-template-columns: 2rem minmax(0, 1fr) auto auto;
+  grid-template-columns: 2.25rem minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
+  padding: 9px 14px;
   cursor: default;
+  transition: background-color var(--transition-row);
 }
 
 .track-row[draggable="true"] {
@@ -380,7 +431,8 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .track-row.is-drop-target {
-  box-shadow: inset 0 2px 0 0 var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* Search is a visual filter: non-matching rows stay in the DOM but hidden. */
@@ -400,15 +452,37 @@ input.visually-hidden:focus-visible + label.button {
   background: var(--accent-soft);
 }
 
+/* The vermilion edge of the playing row. A pseudo element, so the row's
+   grid never shifts when the highlight moves between tracks. */
+.track-row.is-current::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 3px;
+  background: var(--accent);
+}
+
 .track-row.is-failed .track-title {
   color: var(--danger);
 }
 
+/* Track numbers are set in the display face: never a sans numeral. */
 .track-index {
-  font-size: 12px;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
   color: var(--text-muted);
   text-align: right;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+/* The playing row's number: italic, in the accent hue. */
+.track-row.is-current .track-index {
+  font-style: italic;
+  font-weight: 600;
+  color: var(--accent);
 }
 
 .track-text {
@@ -419,6 +493,7 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .track-title {
+  font-family: var(--font-sans);
   font-size: 14px;
   font-weight: 500;
   white-space: nowrap;
@@ -427,6 +502,7 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 .track-artist {
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
@@ -442,7 +518,7 @@ input.visually-hidden:focus-visible + label.button {
   justify-self: end;
 }
 
-/* Per-row actions (remove; the queue task adds play-next next to it) */
+/* Per-row actions (play next, remove) */
 .track-actions {
   display: flex;
   align-items: center;
@@ -458,10 +534,11 @@ input.visually-hidden:focus-visible + label.button {
   height: 26px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
-  font-size: 17px;
+  font-family: var(--font-sans);
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
   opacity: 0;
@@ -476,8 +553,6 @@ input.visually-hidden:focus-visible + label.button {
 
 .row-action:focus-visible {
   opacity: 1;
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
 }
 
 .remove-track:hover {
@@ -504,7 +579,7 @@ input.visually-hidden:focus-visible + label.button {
 
 /* Compact density (#density-toggle): shorter, tighter rows. Session only. */
 .playlist.compact .track-row {
-  padding: 3px 12px;
+  padding: 4px 14px;
   gap: 8px;
 }
 
@@ -524,17 +599,18 @@ input.visually-hidden:focus-visible + label.button {
 .playlist.compact .row-action {
   width: 22px;
   height: 22px;
-  font-size: 15px;
+  font-size: 14px;
 }
 
-/* Drop target feedback while OS files are dragged over the page. */
+/* Drop-zone hint while OS files are dragged over the page. */
 html.is-dragging-files .playlist-panel {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft) inset;
 }
 
 html.is-dragging-files .playlist-scroll {
   background: var(--accent-soft);
+  outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -8px;
 }
 
 /* --------------------------------------------------------------------------
@@ -564,8 +640,11 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .storage-title {
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 11px;
   font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -574,7 +653,8 @@ html.is-dragging-files .playlist-scroll {
   min-width: 90px;
   max-width: 260px;
   height: 8px;
-  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   background: var(--surface-3);
   overflow: hidden;
 }
@@ -584,10 +664,11 @@ html.is-dragging-files .playlist-scroll {
   width: 0%;
   border-radius: inherit;
   background: var(--accent);
-  transition: width 200ms ease;
+  transition: width var(--transition-row);
 }
 
 .meter-text {
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
@@ -628,9 +709,10 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .panel-title {
-  font-size: 13px;
+  font-family: var(--font-display);
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
 }
 
 .queue-panel-body {
@@ -651,9 +733,10 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .queue-column-title {
-  font-size: 11px;
+  font-family: var(--font-sans);
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--text-muted);
 }
@@ -664,12 +747,15 @@ html.is-dragging-files .playlist-scroll {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
+/* One queue / history entry: a small paper slip. */
 .queue-list li {
-  padding: 6px 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  font-family: var(--font-sans);
   font-size: 13px;
   background: var(--surface-2);
   overflow: hidden;
@@ -677,7 +763,6 @@ html.is-dragging-files .playlist-scroll {
   white-space: nowrap;
 }
 
-/* One queue / history entry: the title over its artist. */
 .queue-item {
   display: flex;
   flex-direction: column;
@@ -694,17 +779,21 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .queue-item-title {
+  font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 500;
 }
 
 .queue-item-artist {
+  font-family: var(--font-sans);
   font-size: 11px;
   color: var(--text-muted);
 }
 
 .queue-empty {
+  font-family: var(--font-sans);
   font-size: 12px;
+  font-style: italic;
   color: var(--text-muted);
 }
 
@@ -713,7 +802,7 @@ html.is-dragging-files .playlist-scroll {
 }
 
 /* --------------------------------------------------------------------------
-   Player bar (fixed to the bottom of the viewport)
+   Player bar (fixed to the bottom of the viewport, 2px ink rule above it)
    -------------------------------------------------------------------------- */
 
 .player-bar {
@@ -729,46 +818,97 @@ html.is-dragging-files .playlist-scroll {
   gap: var(--gap);
   padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
   background: var(--surface);
-  /* The design's 2px ink rule above the player bar (no shadows on UI chrome). */
   border-top: 2px solid var(--text);
 }
 
 .player-now {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--surface-gap);
   min-width: 0;
 }
+
+/* --- The signature: cover art in a paper sleeve, vinyl disc peeking out --- */
 
 .cover-frame {
   position: relative;
   flex: 0 0 auto;
-  width: 56px;
-  height: 56px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  width: 62px;
+  height: 62px;
   border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
   display: grid;
   place-items: center;
-  overflow: hidden;
+  /* The disc slides out past the right edge, so the sleeve no longer clips. */
 }
 
+/* The vinyl disc behind the sleeve: grooves, a label and the spindle hole.
+   Only the crescent that pokes out past the sleeve's right edge is visible,
+   so the cover art (above it) always reads as the sleeve front. */
+.cover-frame::before {
+  content: "";
+  position: absolute;
+  z-index: 0;
+  top: 50%;
+  right: -10px;
+  width: 52px;
+  height: 52px;
+  margin-top: -26px;
+  /* Round is allowed here and nowhere else: this is the vinyl disc. */
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at center,
+      var(--color-background) 0 3px, transparent 3px),
+    radial-gradient(circle at center,
+      var(--color-accent) 0 9px, transparent 9px),
+    linear-gradient(115deg, transparent 38%,
+      color-mix(in srgb, var(--color-groove-line) 26%, transparent) 50%,
+      transparent 62%),
+    repeating-radial-gradient(circle at center,
+      var(--color-vinyl-black) 0 2px,
+      color-mix(in srgb, var(--color-groove-line) 14%, var(--color-vinyl-black)) 2px 3px),
+    var(--color-vinyl-black);
+  animation: sleeve-disc-spin var(--disc-spin-duration) linear infinite;
+  /* Still until the music starts; the player bar's play state starts it. */
+  animation-play-state: paused;
+}
+
+/* Spins only while the transport is playing. */
+.player-bar:has(#play-pause.is-playing) .cover-frame::before {
+  animation-play-state: running;
+}
+
+@keyframes sleeve-disc-spin {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* The sleeve's note glyph, shown until a track brings real art. */
 .cover-frame::after {
   content: "\266A";
-  font-size: 20px;
-  color: var(--text-muted);
   position: absolute;
   inset: 0;
+  z-index: 1;
   display: grid;
   place-items: center;
-  z-index: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
+  color: var(--text-muted);
+  pointer-events: none;
 }
 
 .cover-art {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   width: 100%;
   height: 100%;
+  border-radius: var(--radius-sm);
   object-fit: cover;
   display: block;
 }
@@ -785,14 +925,16 @@ html.is-dragging-files .playlist-scroll {
 
 .now-title {
   font-family: var(--font-display);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .now-artist {
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
@@ -811,23 +953,23 @@ html.is-dragging-files .playlist-scroll {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .transport-button {
   display: inline-grid;
   place-items: center;
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text);
   cursor: pointer;
   transition: background var(--transition), color var(--transition),
-    border-color var(--transition), transform var(--transition);
+    border-color var(--transition);
 }
 
 .transport-button:hover {
@@ -835,20 +977,23 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .transport-button:active {
-  transform: scale(0.96);
+  background: var(--surface-3);
 }
 
+/* The record label of the transport: the one accent-filled control. */
 .transport-button.primary {
   width: 44px;
   height: 44px;
+  margin: 0 4px;
+  border-radius: var(--radius);
   background: var(--accent);
   color: var(--accent-text);
   border-color: var(--accent);
 }
 
 .transport-button.primary:hover {
-  filter: brightness(1.08);
   background: var(--accent);
+  filter: brightness(1.08);
 }
 
 .transport-button.toggle {
@@ -862,14 +1007,17 @@ html.is-dragging-files .playlist-scroll {
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
-/* Repeat-one is still "on", but it gets a small badge so all/one/off differ. */
+/* Repeat-one is still "on", but it gets a small serif badge so all/one/off
+   are distinguishable. */
 .transport-button.is-repeat-one::after {
   content: "1";
   position: absolute;
-  top: 0;
-  right: 1px;
-  font-size: 9px;
+  top: -1px;
+  right: 0;
+  font-family: var(--font-display);
+  font-size: 10px;
   font-weight: 700;
+  font-style: italic;
   line-height: 1;
   color: var(--accent);
   pointer-events: none;
@@ -908,18 +1056,76 @@ html.is-dragging-files .playlist-scroll {
   font-variant-numeric: tabular-nums;
 }
 
+/* Sliders: a warm groove with a small vermilion knob. accent-color is the
+   fallback for engines that ignore the thumb pseudo elements. */
 .seek,
 .volume {
   flex: 1 1 auto;
   min-width: 0;
   margin: 0;
-  height: 20px;
+  height: 22px;
+  background: transparent;
   accent-color: var(--accent);
   cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .volume {
   flex: 0 1 120px;
+}
+
+.seek::-webkit-slider-runnable-track,
+.volume::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+/* Firefox paints the filled part from the start of the track: the accent. */
+.seek::-moz-range-track,
+.volume::-moz-range-track {
+  height: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+.seek::-moz-range-progress,
+.volume::-moz-range-progress {
+  height: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+}
+
+.seek::-webkit-slider-thumb,
+.volume::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 17px;
+  margin-top: -7px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  cursor: pointer;
+}
+
+.seek::-moz-range-thumb,
+.volume::-moz-range-thumb {
+  width: 11px;
+  height: 17px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  cursor: pointer;
+}
+
+.seek:focus-visible,
+.volume:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
 }
 
 .volume-button {
@@ -928,16 +1134,21 @@ html.is-dragging-files .playlist-scroll {
   width: 28px;
   height: 28px;
   padding: 0;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
+  transition: background var(--transition), color var(--transition);
 }
 
 .volume-button:hover {
   background: var(--surface-2);
   color: var(--text);
+}
+
+.volume-button.is-muted {
+  color: var(--accent);
 }
 
 .player-side {
@@ -948,11 +1159,13 @@ html.is-dragging-files .playlist-scroll {
   min-width: 0;
 }
 
+/* The canvas frame keeps the CSS height js/app.js reads when drawing. */
 .visualizer {
   width: 100%;
   max-width: 220px;
   height: 44px;
   display: block;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
 }
@@ -969,6 +1182,7 @@ html.is-dragging-files .playlist-scroll {
 .status {
   flex: 1 1 auto;
   min-width: 0;
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--text-muted);
   text-align: right;
@@ -987,6 +1201,7 @@ html.is-dragging-files .playlist-scroll {
   bottom: var(--player-height);
   padding: 8px 12px;
   text-align: center;
+  font-family: var(--font-sans);
   font-size: 13px;
   background: var(--danger-soft);
   color: var(--danger);
@@ -1000,6 +1215,7 @@ html.is-dragging-files .playlist-scroll {
 @media (max-width: 820px) {
   :root {
     --player-height: 210px;
+    --surface-gap: 12px;
   }
 
   .app-header {
@@ -1007,7 +1223,7 @@ html.is-dragging-files .playlist-scroll {
   }
 
   .app-title {
-    font-size: 15px;
+    font-size: 17px;
   }
 
   .search-group {
@@ -1028,8 +1244,19 @@ html.is-dragging-files .playlist-scroll {
   }
 
   .cover-frame {
-    width: 44px;
-    height: 44px;
+    width: 48px;
+    height: 48px;
+  }
+
+  .cover-frame::before {
+    right: -8px;
+    width: 40px;
+    height: 40px;
+    margin-top: -20px;
+  }
+
+  .cover-frame::after {
+    font-size: 18px;
   }
 
   .player-side {
@@ -1061,11 +1288,17 @@ html.is-dragging-files .playlist-scroll {
   }
 }
 
+/* Slow and gentle — and a spinning disc is never stepped down to a blur. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .cover-frame::before {
+    animation: none !important;
   }
 }

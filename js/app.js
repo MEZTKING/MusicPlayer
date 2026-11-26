@@ -66,9 +66,6 @@
   /** Bar height (0-1 of the canvas) while nothing is playing: an idle baseline. */
   var VISUALIZER_IDLE_LEVEL = 0.06;
 
-  /** Bar colour when the theme's --accent cannot be resolved. */
-  var VISUALIZER_FALLBACK_COLOR = '#2f6fed';
-
   /** Shown while a duration is unknown (probing, or the probe failed). */
   var UNKNOWN_DURATION = '--:--';
   var UNKNOWN_ARTIST = 'Unknown artist';
@@ -3436,6 +3433,22 @@
     return { width: width, height: height, dpr: dpr };
   }
 
+  /**
+   * Bar colour when the theme's --accent cannot be resolved. The canvas'
+   * inherited ink is read back from the cascade instead of being hard-coded:
+   * design/tokens.css stays the only file in the app that names a colour.
+   */
+  function inheritedInkColor(el) {
+    try {
+      if (typeof getComputedStyle === 'function' && el) {
+        return String(getComputedStyle(el).color || '').trim();
+      }
+    } catch (error) {
+      // No cascade available (which is why we are here): fall through.
+    }
+    return '';
+  }
+
   /** Resolve the theme accent once per animation burst (not once per frame). */
   function visualizerBarColor() {
     if (visualizerAccent) {
@@ -3451,7 +3464,8 @@
     } catch (error) {
       accent = '';
     }
-    visualizerAccent = accent || VISUALIZER_FALLBACK_COLOR;
+    visualizerAccent = accent || inheritedInkColor(refs.visualizer) ||
+      inheritedInkColor(typeof document !== 'undefined' ? document.body : null);
     return visualizerAccent;
   }
 

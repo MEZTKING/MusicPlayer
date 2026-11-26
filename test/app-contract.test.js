@@ -1168,6 +1168,13 @@ function createSandbox(options = {}) {
     };
   }
 
+  // The cascade is only installed for the tests that care about theme colours
+  // (the visualizer resolves its bar colour from --accent); everywhere else the
+  // sandbox has no getComputedStyle, exactly like a bare JS engine.
+  if (typeof options.getComputedStyle === 'function') {
+    box.getComputedStyle = options.getComputedStyle;
+  }
+
   box.URL = {
     createObjectURL(value) {
       const url = 'blob:test/' + (objectUrls.length + 1);
@@ -5291,6 +5298,46 @@ test('visualizer: the canvas is sized from the CSS box on HiDPI screens', () => 
     assert.ok(bar.x >= 0 && bar.x + bar.width <= 400, 'bars stay inside the canvas');
     assert.ok(bar.y >= 0 && bar.y + bar.height <= 88);
   }
+});
+
+test('visualizer: the bars are painted with the theme accent read from the cascade', () => {
+  const asked = [];
+  const harness = createSandbox({
+    getComputedStyle: () => ({
+      getPropertyValue(name) {
+        asked.push(name);
+        return name === '--accent' ? ' #c23b22 ' : '';
+      },
+      color: 'rgb(35, 27, 21)'
+    })
+  });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(flushFrames(harness, 1), 1);
+  assert.equal(canvasContext(harness).fillStyle, '#c23b22',
+    'the bars use the accent token, not a colour of their own');
+  assert.ok(asked.includes('--accent'),
+    'the accent comes from the document root custom properties');
+});
+
+test('visualizer: an unresolvable accent falls back to the inherited ink, not a hard-coded colour', () => {
+  const harness = createSandbox({
+    getComputedStyle: (el) => ({
+      getPropertyValue: () => '',
+      // The canvas inherits the theme's text colour from the cascade.
+      color: el ? 'rgb(35, 27, 21)' : ''
+    })
+  });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(flushFrames(harness, 1), 1);
+  assert.equal(canvasContext(harness).fillStyle, 'rgb(35, 27, 21)',
+    'the fallback is still a look colour, resolved from the page');
+  // The stylesheet is the only place a colour is written: js/app.js has none.
+  assert.doesNotMatch(appSource, /#[0-9a-f]{3,8}\b/i, 'no hex colour literal in js/app.js');
+  assert.doesNotMatch(appSource, /\b(?:rgba?|hsla?)\s*\(/i, 'no rgb()/hsl() literal in js/app.js');
 });
 
 /* =========================================================================

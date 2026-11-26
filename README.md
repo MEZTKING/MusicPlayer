@@ -2,11 +2,15 @@
 
 A local-first music player that runs entirely in your browser. Import audio from
 your device, keep the library between visits, and play it back with a play queue,
-shuffle/repeat, cover art, a spectrum visualizer and a fixed 3-second crossfade.
+shuffle/repeat, cover art, a spectrum visualizer and a fixed 3-second crossfade —
+all dressed in the **Record Shop Sleeve** look (see `design/DESIGN.md`): warm
+paper tones, one vermilion accent, Fraunces display type and a vinyl disc peeking
+out of the sleeve behind the cover art.
 
 There is **no build step, no backend, no account and no network traffic**: just
-static files (`index.html`, `css/styles.css`, `js/player-core.js`, `js/app.js`)
-and two classic scripts. Your audio never leaves the machine.
+static files (`index.html`, `design/tokens.css`, `css/styles.css`,
+`js/player-core.js`, `js/app.js`), two classic scripts and the self-hosted
+typefaces in `fonts/`. Your audio never leaves the machine.
 
 ---
 
@@ -109,8 +113,26 @@ Notes:
   blobs) to help you stay under the ~1 GB this version targets.
 - `Clear site data` removes the library, the settings and the database and
   resets the UI.
-- Light and dark themes follow `prefers-color-scheme`; the layout works from
-  phone widths up.
+
+**Look — "Record Shop Sleeve"**
+- The design source of truth is `design/DESIGN.md` + `design/tokens.css`, which
+  `index.html` links **before** `css/styles.css`. Every colour, typeface and
+  corner radius in the app comes from the tokens file: warm paper neutrals, one
+  vermilion accent (the palette table lives in `design/DESIGN.md`), hairline warm
+  borders and a single 4px radius.
+- Both themes come from that one file: dark mode follows
+  `prefers-color-scheme` (there is no manual toggle), swapping paper for warm
+  ink while the accent hue and all layout stay identical.
+- Type is **Fraunces** for display copy (app title, now-playing title, panel and
+  queue titles, the empty state, track numbers) and **Instrument Sans** for
+  everything else, both vendored as `.woff2` under `fonts/` (with their OFL
+  licences) — nothing is fetched from a CDN, so the page renders identically
+  offline and from `file://`.
+- The signature detail: the cover art sits in a paper sleeve with a **vinyl disc
+  peeking out from behind it** (a CSS pseudo element with grooves, a vermilion
+  label and a spindle hole; it turns while a track plays), and **the playing row
+  gets a vermilion left edge with its track number set in italic Fraunces**.
+- The layout works from phone widths up.
 
 ---
 
@@ -144,8 +166,9 @@ Known limitations:
 
 ## Your data stays on this device
 
-Nothing is uploaded and the app makes no network requests at runtime (icons and
-the favicon are inline; the CSS and scripts are local files).
+Nothing is uploaded and the app makes no network requests at runtime (the
+favicon is inline; the design tokens, the CSS, the scripts and the fonts are all
+local files).
 
 **What is stored, and where**
 
@@ -244,8 +267,15 @@ node --test test/app-contract.test.js
   malformed, compressed and unsynchronised tags).
 - `test/dom-contract.test.js` — the static shell: all required IDs present exactly
   once, classic (non-module) scripts in the right order, no remote assets, the
-  dark-theme block, the fixed player bar and scrollable playlist, the sort and
-  density controls, and every CSS state hook the app toggles.
+  fixed player bar and scrollable playlist, the sort and density controls, and
+  every CSS state hook the app toggles. It also pins the design contract: the
+  tokens are linked before `css/styles.css` and aliased (not redefined), every
+  colour/font/corner referenced by the components resolves to a
+  `design/tokens.css` token, no app file names a typeface or writes a hex
+  colour, the fonts are vendored `.woff2` (no CDN), the sleeve + vinyl disc and
+  the playing-row vermilion edge with its italic serif number are kept, and the
+  look's discipline holds (one accent, no shadows, gradients only on the cover
+  art, nothing rounding past 4px but the disc).
 - `test/app-contract.test.js` — drives `js/app.js` in a dependency-free fake DOM
   (with fake `Audio`, IndexedDB, `localStorage`, Media Session, timers and Web
   Audio) through import, playback, seek/volume, shuffle/repeat, the play queue,
@@ -374,11 +404,28 @@ then `node scripts/make-fixtures.js` for the four sample WAVs.
 - [ ] The Network panel shows no requests beyond the page's own local assets —
       no external calls while importing, playing or extracting covers.
 
-### 11. Look and feel
-- [ ] Light and dark themes follow the OS setting.
+### 11. Look and feel — "Record Shop Sleeve"
+- [ ] Light and dark themes follow the OS setting (there is no manual toggle):
+      light is warm paper, dark is warm ink, and both keep the single vermilion
+      accent hue. The layout does not shift between them.
+- [ ] The typefaces render offline: **Fraunces** for the app title, the
+      now-playing title, the panel/queue titles and the empty state;
+      **Instrument Sans** for buttons, rows, inputs and status text. The Network
+      panel shows the fonts served from `fonts/` (or nothing at all offline),
+      never a CDN.
+- [ ] The cover art sits in a paper **sleeve** with a **vinyl disc** peeking out
+      from behind it (grooves, vermilion label, spindle hole). The disc turns
+      while a track plays and stops when paused.
+- [ ] The playing row keeps its soft accent background and gains a **vermilion
+      left edge**; its track number turns **italic Fraunces** in the accent
+      colour, while the other rows keep a plain serif number in muted ink.
+- [ ] Everything else reads like the design file: one 4px corner radius (nothing
+      pill-shaped), hairline warm borders, a 2px ink rule above the player bar,
+      no drop shadows and no gradients outside the cover art.
 - [ ] At a 375 px-wide viewport the player bar and playlist remain usable with no
       horizontal scrolling.
-- [ ] Reduced-motion OS settings do not break the layout or playback.
+- [ ] Reduced-motion OS settings do not break the layout or playback (the disc
+      does not spin; rows and hovers snap instead of fading).
 
 ### 12. Failure handling
 - [ ] Point the player at a corrupt/unsupported file: the row is marked failed,
@@ -394,12 +441,15 @@ then `node scripts/make-fixtures.js` for the four sample WAVs.
 
 ```
 index.html                 Markup: header, playlist, storage panel, queue panel, player bar
-css/styles.css             Flat theme with custom properties + prefers-color-scheme dark
+design/DESIGN.md           The chosen look: "Record Shop Sleeve" (palette, type, corners, motion)
+design/tokens.css          Design tokens: colours, @font-face faces, radius — linked before css/styles.css
+fonts/                     Vendored Fraunces + Instrument Sans .woff2 faces (+ their OFL licences)
+css/styles.css             Component styling in the look; aliases the tokens onto the app's variables
 js/player-core.js          Pure helpers (UMD classic script: window.PlayerCore / module.exports)
 js/app.js                  All DOM, media, storage and Web Audio side effects
 scripts/make-fixtures.js   Deterministic WAV fixture generator (Node, no dependencies)
 test/player-core.test.js   Unit tests for the pure helpers
-test/dom-contract.test.js  Static HTML/CSS contract tests
+test/dom-contract.test.js  Static HTML/CSS contract tests (incl. the design contract)
 test/app-contract.test.js  Behaviour tests driving app.js in a fake DOM
 test/fixtures/             Generated WAVs (gitignored — never committed)
 ```
@@ -407,4 +457,7 @@ test/fixtures/             Generated WAVs (gitignored — never committed)
 `js/player-core.js` loads first and knows nothing about the DOM; `js/app.js`
 loads second and owns every side effect. Both are classic scripts — there are no
 ES modules and no build step, which is why the page also works straight from
-`file://`.
+`file://`. The design tokens load before `css/styles.css` so the app's own
+variables (`--accent`, `--radius`, `--font-display`, …) resolve to them: the
+token file is the one place a colour, typeface or corner is written, in both
+themes, and the fonts it `@font-face`s are the vendored files in `fonts/`.

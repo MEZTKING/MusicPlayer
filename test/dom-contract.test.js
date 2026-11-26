@@ -107,6 +107,16 @@ function escapeRe(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * True when a css url() value is a local relative path: no scheme (http:,
+ * data:), no protocol-relative //, and no root-absolute / — the last still
+ * resolves under http:// but points outside the app and breaks the page
+ * when it is opened straight from file://.
+ */
+function isLocalRelativeUrl(url) {
+  return !/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(url);
+}
+
 test('the shell files include the design tokens', () => {
   for (const file of ['index.html', 'css/styles.css', 'design/tokens.css', 'design/DESIGN.md',
     'js/player-core.js', 'js/app.js']) {
@@ -225,8 +235,12 @@ test('css/styles.css aliases the design tokens onto the custom properties the ap
   assert.equal(props.get('--gap'), '12px');
   assert.equal(props.get('--player-height'), '132px', 'desktop player height');
   assert.match(props.get('--transition') || '', /\d+m?s/, '--transition stays a real duration');
-  assert.match(root, /--font-mono:/, 'tabular durations keep the mono stack');
   assert.equal(props.get('--font-sans'), 'var(--font-body)', 'body type is Instrument Sans');
+
+  // The tabular stack is type, so it is a design token too: no stylesheet
+  // outside design/tokens.css names a font.
+  assert.match(tokens, /--font-mono:\s*[^;]+monospace/, 'tabular durations keep the mono stack');
+  assert.doesNotMatch(css, /--font-mono:/, 'the mono stack is declared in design/tokens.css');
 
   const mobile = customProps(blockFor(css, /@media\s*\(max-width:\s*820px\)\s*/));
   assert.equal(mobile.get('--player-height'), '210px', 'the small-screen player height is kept');
@@ -244,29 +258,50 @@ test('css/styles.css writes no colour of its own', () => {
 });
 
 test('the design fonts are self-hosted: local .woff2 files, no remote font loading', () => {
-  const faces = Array.from(tokens.matchAll(/@font-face\s*\{([^}]*)\}/g), (match) => match[1]);
+  // Every @font-face in BOTH stylesheets is inspected. css/styles.css declares
+  // none of its own today, but if one ever appears there its sources are held
+  // to exactly the same rule as the token faces: a scheme, a protocol-relative
+  // //, or a root-absolute / would fetch something remote or outside the app
+  // and break both the offline promise and a file:// load.
+  const stylesheets = [
+    { file: 'design/tokens.css', dir: path.join(ROOT, 'design'), text: tokens },
+    { file: 'css/styles.css', dir: path.join(ROOT, 'css'), text: css }
+  ];
+  const faces = [];
+  for (const sheet of stylesheets) {
+    for (const match of stripComments(sheet.text).matchAll(/@font-face\s*\{([^}]*)\}/g)) {
+      faces.push({ file: sheet.file, dir: sheet.dir, body: match[1] });
+    }
+  }
   assert.ok(faces.length >= 3, 'Fraunces (roman + italic) and Instrument Sans should be declared');
 
   const families = new Set();
   const styles = new Set();
   for (const face of faces) {
-    assert.match(face, /font-display:\s*swap/, 'every face swaps in while it loads');
-    assert.match(face, /font-weight:\s*\d+/, 'every face declares the weights it covers');
+    assert.match(face.body, /font-display:\s*swap/,
+      `${face.file}: every face swaps in while it loads`);
+    assert.match(face.body, /font-weight:\s*\d+/,
+      `${face.file}: every face declares the weights it covers`);
 
-    const urls = Array.from(face.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g), (match) => match[1]);
-    assert.equal(urls.length, 1, 'one source per face');
+    const urls = Array.from(face.body.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g), (match) => match[1]);
+    assert.equal(urls.length, 1, `${face.file}: one source per face`);
     const url = urls[0];
-    assert.match(url, /^\.\.?\/[\w\-./]+\.woff2$/i, `the font url must be a local relative file: ${url}`);
-    assert.match(face, /format\(\s*["']?woff2["']?\s*\)/, `the face declares the woff2 format: ${url}`);
+    assert.ok(isLocalRelativeUrl(url),
+      `${face.file}: the font url must be a local relative file: ${url}`);
+    assert.match(url, /^\.\.?\/[\w\-./]+\.woff2$/i,
+      `${face.file}: the font url must be a local relative file: ${url}`);
+    assert.match(face.body, /format\(\s*["']?woff2["']?\s*\)/,
+      `${face.file}: the face declares the woff2 format: ${url}`);
 
-    // Resolve the url the way the browser would: relative to design/tokens.css.
-    const file = path.resolve(path.join(ROOT, 'design'), url);
-    assert.ok(fs.existsSync(file), `missing font binary: ${url}`);
+    // Resolve the url the way the browser would: relative to the stylesheet
+    // that declares the face (design/ for tokens.css, css/ for styles.css).
+    const file = path.resolve(face.dir, url);
+    assert.ok(fs.existsSync(file), `${face.file}: missing font binary: ${url}`);
     const bytes = fs.readFileSync(file);
     assert.equal(bytes.toString('latin1', 0, 4), 'wOF2', `${url} should be a real woff2 file`);
 
-    families.add((/font-family:\s*["']?([^"';]+)/.exec(face) || [])[1].trim());
-    styles.add(((/font-style:\s*([a-z]+)/.exec(face) || [])[1] || '').trim());
+    families.add((/font-family:\s*["']?([^"';]+)/.exec(face.body) || [])[1].trim());
+    styles.add(((/font-style:\s*([a-z]+)/.exec(face.body) || [])[1] || '').trim());
   }
 
   assert.ok(families.has('Fraunces'), 'Fraunces is the display face');
@@ -275,7 +310,7 @@ test('the design fonts are self-hosted: local .woff2 files, no remote font loadi
   assert.ok(styles.has('normal'));
 
   // Regular and bold Fraunces ship in one variable file, Instrument Sans 400-600.
-  const weights = faces.map((face) => (/\s+font-weight:\s*([^;]+);/.exec(`\n${face}`) || [])[1]);
+  const weights = faces.map((face) => (/\s+font-weight:\s*([^;]+);/.exec(`\n${face.body}`) || [])[1]);
   assert.ok(weights.some((value) => /100\s+900/.test(value || '')), 'Fraunces covers regular and bold');
   assert.ok(weights.some((value) => /400\s+700/.test(value || '')), 'Instrument Sans covers 400-600');
 
@@ -290,8 +325,8 @@ test('no stylesheet loads anything remote', () => {
     assert.doesNotMatch(source, /@import/i, `${file} must not @import (fonts are local)`);
     assert.doesNotMatch(source, /https?:\/\//i, `${file} must not reference a remote url`);
     for (const match of source.matchAll(/url\(\s*["']?([^"')]+)/g)) {
-      assert.ok(!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(match[1]),
-        `${file} must only load local files: ${match[1]}`);
+      assert.ok(isLocalRelativeUrl(match[1]),
+        `${file} must only load local relative files: ${match[1]}`);
     }
   }
 });
@@ -319,6 +354,199 @@ test('playlist scrolls while the player bar stays fixed', () => {
   assert.match(css, /\.playlist-scroll\s*\{[^}]*overflow-y:\s*auto/,
     '.playlist-scroll should scroll vertically');
 });
+
+/* =========================================================================
+ * The look's signature and its discipline:
+ *   - the cover art sits in a paper sleeve with a vinyl disc behind it,
+ *   - the playing row gets a vermilion edge and an italic serif number,
+ *   - every colour, typeface and corner comes from design/tokens.css.
+ * ====================================================================== */
+
+/** Declarations of the first rule whose selector matches `header`. */
+function ruleFor(source, header) {
+  return blockFor(source, header);
+}
+
+/** The selector that encloses the declaration at `index` (flat rules only). */
+function selectorAt(source, index) {
+  const before = source.slice(0, index);
+  return before.slice(before.lastIndexOf('}') + 1, before.lastIndexOf('{')).trim();
+}
+
+const DECLARATIONS = stripComments(css);
+
+test('the signature: the cover art sits in a paper sleeve with a vinyl disc behind it', () => {
+  const frame = ruleFor(css, /\.cover-frame\s*\{/);
+  assert.ok(frame, '.cover-frame is the sleeve');
+  assert.match(frame, /position:\s*relative/, 'the sleeve anchors the disc and the note');
+  assert.match(frame, /border:\s*1px\s+solid\s+var\(--border\)/, 'the sleeve has a hairline paper edge');
+  assert.match(frame, /background:\s*var\(--surface-2\)/, 'the sleeve is paper');
+  assert.doesNotMatch(frame, /overflow:\s*hidden/, 'the sleeve must not clip the disc');
+
+  // The disc itself: a black platter with grooves, an accent label and a hole.
+  const disc = ruleFor(css, /\.cover-frame::before\s*\{/);
+  assert.ok(disc, '.cover-frame::before draws the vinyl disc');
+  assert.match(disc, /content:/, 'the disc is a pseudo element (no new markup)');
+  assert.match(disc, /position:\s*absolute/);
+  assert.match(disc, /border-radius:\s*50%/, 'the disc is the look\'s one circle');
+  assert.match(disc, /repeating-radial-gradient/, 'the disc has grooves');
+  assert.match(disc, /radial-gradient[^;]*var\(--color-accent\)/s, 'the disc has an accent label');
+  assert.match(disc, /var\(--color-vinyl-black\)/, 'the disc is vinyl black');
+  assert.match(disc, /var\(--color-groove-line\)/, 'the grooves are cut in the warm rule colour');
+  assert.match(disc, /right:\s*-\d+px/, 'the disc peeks out past the sleeve');
+  assert.match(disc, /animation-play-state:\s*paused/, 'the disc is still until the music starts');
+
+  // It turns while playing, driven by the transport's own class: no new JS.
+  const spin = ruleFor(css, /\.player-bar:has\(#play-pause\.is-playing\) \.cover-frame::before\s*\{/);
+  assert.ok(spin, 'the disc is started by the .is-playing class the app already toggles');
+  assert.match(spin, /animation-play-state:\s*running/);
+  const animation = (/animation:\s*([a-z0-9-]+)/.exec(disc) || [])[1];
+  assert.ok(animation, 'the disc names its keyframes');
+  assert.match(DECLARATIONS, new RegExp(`@keyframes\\s+${escapeRe(animation)}\\s*\\{[\\s\\S]*?rotate\\(360deg\\)`),
+    `@keyframes ${animation} turns the disc a full circle`);
+
+  // The sleeve's note placeholder still shows when a track has no art, and the
+  // art itself paints above both pseudo elements.
+  const note = ruleFor(css, /\.cover-frame::after\s*\{/);
+  assert.match(note, /content:/, 'the placeholder glyph is kept');
+  const zIndex = (body, prop = 'z-index') =>
+    Number((new RegExp(`${prop}:\\s*(-?\\d+)`).exec(body || '') || [])[1] ?? NaN);
+  assert.ok(zIndex(disc) < zIndex(note), 'the disc sits behind the sleeve note');
+  assert.ok(zIndex(note) < zIndex(ruleFor(css, /\.cover-art\s*\{/)),
+    'the cover art paints over both');
+});
+
+test('the signature: the playing row gets a vermilion edge and an italic serif number', () => {
+  // The edge: a pseudo element, so the row's grid never shifts.
+  assert.match(ruleFor(css, /\.track-row\s*\{/), /position:\s*relative/,
+    'rows anchor their own edge');
+  const edge = ruleFor(css, /\.track-row\.is-current::before\s*\{/);
+  assert.ok(edge, '.track-row.is-current::before draws the vermilion edge');
+  assert.match(edge, /content:/);
+  assert.match(edge, /position:\s*absolute/);
+  assert.match(edge, /inset-inline-start:\s*0|left:\s*0/, 'the edge hugs the left side');
+  assert.match(edge, /width:\s*\d+px/);
+  assert.match(edge, /background:\s*var\(--accent\)/, 'the edge is the one accent colour');
+
+  // The highlight is kept, and fades in gently (200ms, per the design note).
+  assert.match(ruleFor(css, /\.track-row\.is-current\s*\{/), /background:\s*var\(--accent-soft\)/);
+  assert.match(customProps(blockFor(css, /:root\s*\{/)).get('--transition-row') || '', /^200ms/,
+    'rows fade their highlight in over 200ms');
+  assert.match(ruleFor(css, /\.track-row\s*\{/), /transition:\s*background-color\s+var\(--transition-row\)/);
+
+  // Numbers are always set in the display face; the playing one is italic and
+  // in the accent — never a sans numeral.
+  assert.match(ruleFor(css, /\.track-index\s*\{/), /font-family:\s*var\(--font-display\)/);
+  const currentIndex = ruleFor(css, /\.track-row\.is-current\s+\.track-index\s*\{/);
+  assert.ok(currentIndex, 'the playing row styles its number');
+  assert.match(currentIndex, /font-style:\s*italic/);
+  assert.match(currentIndex, /color:\s*var\(--accent\)/);
+});
+
+test('every colour in the app comes from design/tokens.css', () => {
+  // No app file writes a colour of its own (css/styles.css is covered above).
+  for (const file of ['index.html', 'js/app.js', 'js/player-core.js']) {
+    const source = stripComments(readSource(file));
+    assert.doesNotMatch(source, /#[0-9a-f]{3,8}\b/i, `${file} must not hard-code a hex colour`);
+    assert.doesNotMatch(source, /\b(?:rgba?|hsla?|oklch|lab)\s*\(/i,
+      `${file} must not hard-code a colour function`);
+  }
+
+  // Every colour custom property the component rules reference is a token.
+  const lightTokens = customProps(blockFor(tokens, /:root\s*\{/));
+  let referenced = 0;
+  for (const match of DECLARATIONS.matchAll(/var\((--color-[a-z0-9-]+)\)/g)) {
+    referenced += 1;
+    assert.ok(lightTokens.has(match[1]),
+      `${match[1]} must be declared in design/tokens.css`);
+  }
+  assert.ok(referenced > 10, 'the components really are painted from the tokens');
+});
+
+test('every typeface and corner in the app comes from design/tokens.css', () => {
+  // Only token font stacks: no family is named outside the design file.
+  for (const match of DECLARATIONS.matchAll(/font-family:\s*([^;]+);/g)) {
+    assert.match(match[1].trim(), /^var\(--font-[a-z-]+\)$/,
+      `font-family must come from a token, got ${match[1].trim()}`);
+  }
+  const typefaces = /(fraunces|instrument\s*sans|georgia|ui-monospace|sfmono|menlo|consolas|system-ui|sans-serif|\bserif\b|\bmonospace\b)/i;
+  for (const file of ['index.html', 'css/styles.css', 'js/app.js', 'js/player-core.js']) {
+    assert.doesNotMatch(stripComments(readSource(file)), typefaces,
+      `${file} must not name a typeface (design/tokens.css owns the fonts)`);
+  }
+  assert.match(tokens, /--font-mono:/, 'the tabular stack is a type token too');
+
+  // One 4px corner, and nothing rounds further except the vinyl disc.
+  for (const match of DECLARATIONS.matchAll(/border-radius:\s*([^;]+);/g)) {
+    const value = match[1].trim();
+    if (/^var\(--radius(?:-sm|-pill)?\)$/.test(value) || value === 'inherit') continue;
+    assert.equal(value, '50%', `only the vinyl disc may round past 4px (got ${value})`);
+    assert.match(selectorAt(DECLARATIONS, match.index), /\.cover-frame::before/,
+      'the 50% circle belongs to the vinyl disc');
+  }
+});
+
+test('the look keeps its discipline: no shadows, no chrome gradients, gentle motion', () => {
+  assert.doesNotMatch(DECLARATIONS, /box-shadow|text-shadow/, 'the look never uses shadows');
+  assert.doesNotMatch(DECLARATIONS, /transform:\s*scale/, 'nothing bounces');
+
+  // Gradients belong to the cover art; everything else is flat paper and ink.
+  for (const match of DECLARATIONS.matchAll(/gradient\(/g)) {
+    assert.match(selectorAt(DECLARATIONS, match.index), /\.cover-frame::before/,
+      'only the cover art may use a gradient');
+  }
+
+  // Both themes come from the token file, so no palette override lives here.
+  assert.doesNotMatch(DECLARATIONS, /prefers-color-scheme/,
+    'design/tokens.css owns every colour, in both themes');
+
+  // Reduced motion is respected, and the disc is stopped (not stepped to a blur).
+  assert.match(DECLARATIONS, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(DECLARATIONS, /animation-iteration-count:\s*1\s*!important/);
+  assert.match(DECLARATIONS, /\.cover-frame::before\s*\{[^}]*animation:\s*none/);
+});
+
+test('every screen is dressed in the look: paper surfaces, one accent, hairlines', () => {
+  for (const selector of ['.app-header', '.playlist-panel', '.playlist-toolbar',
+    '.storage-panel', '.queue-panel', '.player-bar']) {
+    const rule = ruleFor(css, new RegExp(`${escapeRe(selector)}\\s*\\{`));
+    assert.ok(rule, `${selector} is styled`);
+    assert.match(rule, /var\(--surface\)/, `${selector} is a paper surface`);
+  }
+
+  // The 2px ink rule above the player bar is the only heavy line in the app.
+  assert.match(ruleFor(css, /\.player-bar\s*\{/), /border-top:\s*2px\s+solid\s+var\(--text\)/);
+  for (const selector of ['.app-header', '.playlist-panel', '.playlist-toolbar',
+    '.storage-panel', '.queue-panel']) {
+    const rule = ruleFor(css, new RegExp(`${escapeRe(selector)}\\s*\\{`));
+    assert.match(rule, /border(?:-top|-bottom)?:\s*1px\s+solid\s+var\(--border\)/,
+      `${selector} keeps a hairline border`);
+  }
+
+  // Buttons, inputs and the meter share the one 4px corner.
+  for (const selector of ['.button', '.search-input', '.storage-panel', '.playlist-panel']) {
+    assert.match(ruleFor(css, new RegExp(`${escapeRe(selector)}\\s*\\{`)),
+      /border-radius:\s*var\(--radius\)/, `${selector} uses the 4px corner`);
+  }
+
+  // The sliders are themed rather than left to the browser default.
+  assert.match(ruleFor(css, /\.seek::-webkit-slider-thumb,\s*\.volume::-webkit-slider-thumb\s*\{/),
+    /background:\s*var\(--accent\)/, 'the slider knob is vermilion (WebKit)');
+  assert.match(ruleFor(css, /\.seek::-moz-range-thumb,\s*\.volume::-moz-range-thumb\s*\{/),
+    /background:\s*var\(--accent\)/, 'the slider knob is vermilion (Gecko)');
+  assert.match(ruleFor(css, /\.seek::-moz-range-progress,\s*\.volume::-moz-range-progress\s*\{/),
+    /background:\s*var\(--accent\)/, 'the played part of the groove is vermilion');
+
+  // The transport's play button is the one accent-filled control.
+  assert.match(ruleFor(css, /\.transport-button\.primary\s*\{/),
+    /background:\s*var\(--accent\)[^}]*color:\s*var\(--accent-text\)/s);
+
+  // The empty state, the status line and the drop-zone hint are dressed too.
+  assert.match(ruleFor(css, /\.empty-state\s*\{/), /font-family:\s*var\(--font-display\)/);
+  assert.match(css, /\.status\.is-error\s*\{[^}]*var\(--danger\)/);
+  assert.match(css, /html\.is-dragging-files \.playlist-scroll\s*\{[^}]*var\(--accent\)/);
+});
+
 
 test('#empty-state is present and visible on load', () => {
   const tag = (html.match(/<p[^>]*\sid="empty-state"[^>]*>/i) || [])[0];

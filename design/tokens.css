@@ -48,6 +48,9 @@
   --color-vinyl-black: #0e0b09;
   --font-display: Fraunces, Georgia, serif;
   --font-body: "Instrument Sans", system-ui, sans-serif;
+  /* Tabular figures for times and durations: never the UI face, never a
+     proportional one, so the seek clock cannot jitter as the digits change. */
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   --radius: 4px;
 
   /* Derived tokens: the app has states the eight palette colours do not cover.
