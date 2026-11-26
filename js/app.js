@@ -11,7 +11,10 @@
  *   - rendering playlist rows and best-effort duration probing
  *   - playback: one primary audio element behind transitionTo(), transport
  *     buttons, live seek scrubbing, volume and mute
- * Later tasks add shuffle/repeat, persistence, cover art, .m3u and the queue.
+ *   - shuffle and repeat, plus the in-memory play queue (upNext) and history
+ *     that the transport drains before it falls back to the playlist order
+ * Later tasks add persistence, Media Session/keyboard, cover art, .m3u, the
+ * queue panel UI and the crossfade.
  */
 (function () {
   'use strict';
@@ -42,6 +45,26 @@
   /** #seek is a percentage slider (min 0, max 100, step 1). */
   var SEEK_PERCENT_MAX = 100;
 
+  /** #repeat cycles through these modes in order. */
+  var REPEAT_CYCLE = ['off', 'all', 'one'];
+
+  /** Accessible labels / titles for the repeat toggle (index.html starts at off). */
+  var REPEAT_LABELS = {
+    off: 'Repeat off',
+    all: 'Repeat all',
+    one: 'Repeat one'
+  };
+
+  /** #status copy for each repeat mode. */
+  var REPEAT_STATUS = {
+    off: 'Repeat off.',
+    all: 'Repeat all tracks.',
+    one: 'Repeat one track.'
+  };
+
+  var SHUFFLE_ON = 'Shuffle on.';
+  var SHUFFLE_OFF = 'Shuffle off.';
+
   /* --- State ------------------------------------------------------------ */
 
   /**
@@ -59,9 +82,18 @@
     isSeeking: false, // true while the user drags #seek (timeupdate stands down)
     volume: 1,
     muted: false,
-    // Reserved for the shuffle/repeat task (T5): the toggles are not wired yet.
     shuffle: false,
-    repeatMode: 'off'
+    repeatMode: 'off',
+    /**
+     * A permutation of the *original* track positions, used only while shuffle
+     * is on (see buildShuffledOrder). It is rebuilt whenever the library
+     * changes (import/clear/load/remove/reorder) and sanitized before every
+     * use, so a stale index can never be played.
+     */
+    shuffledOrder: [],
+    /** Play queue (track ids, head = next up) and history (ids, newest first). */
+    upNext: [],
+    history: []
   };
 
   var refs = {}; // cached elements, filled in by init()
@@ -219,6 +251,8 @@
 
     if (stats.added > 0) {
       renumberOrders();
+      // The library changed: keep the shuffle order a valid permutation.
+      rebuildShuffledOrder();
       renderPlaylist();
     }
 
@@ -454,6 +488,231 @@
     if (refs.emptyState) {
       refs.emptyState.hidden = state.tracks.length > 0;
     }
+  }
+
+  /* --- Shuffle and repeat ----------------------------------------------- */
+
+  /**
+   * sanitizeShuffledOrder(order, length) -> new array
+   *
+   * Keeps only unique, whole indices that still point at a track. Anything
+   * left over from a longer library (e.g. after removing tracks) is dropped
+   * here, so resolveNext/resolvePrev never see a stale position.
+   */
+  function sanitizeShuffledOrder(order, length) {
+    var list = Array.isArray(order) ? order : [];
+    var count = length > 0 ? length : 0;
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var value = list[i];
+      if (typeof value !== 'number' || !isFinite(value) || Math.trunc(value) !== value) {
+        continue;
+      }
+      if (value < 0 || value >= count || seen[value]) {
+        continue;
+      }
+      seen[value] = true;
+      out.push(value);
+    }
+    return out;
+  }
+
+  /**
+   * completeShuffledOrder(order, length) -> new array
+   *
+   * Repairs an order that no longer covers the library: the surviving
+   * positions keep their relative order (that continuity is what "shuffle
+   * stays consistent" means) and freshly added tracks are folded in at random
+   * positions.
+   */
+  function completeShuffledOrder(order, length) {
+    var clean = sanitizeShuffledOrder(order, length);
+    if (clean.length === length) {
+      return clean;
+    }
+    var seen = {};
+    var index;
+    for (index = 0; index < clean.length; index += 1) {
+      seen[clean[index]] = true;
+    }
+    var missing = [];
+    for (index = 0; index < length; index += 1) {
+      if (!seen[index]) {
+        missing.push(index);
+      }
+    }
+    return clean.concat(core.buildShuffledOrder(missing));
+  }
+
+  /**
+   * rebuildShuffledOrder() — draw a fresh shuffle order for the current
+   * library. Called when shuffle is switched on and whenever the library
+   * changes (import/clear/load/remove/reorder) while shuffle is on. Does
+   * nothing (and empties the order) while shuffle is off.
+   */
+  function rebuildShuffledOrder() {
+    if (!state.shuffle || state.tracks.length === 0) {
+      state.shuffledOrder = [];
+      return state.shuffledOrder;
+    }
+    state.shuffledOrder = core.buildShuffledOrder(state.tracks.length);
+    return state.shuffledOrder;
+  }
+
+  /**
+   * shuffledOrderForUse() — the order handed to resolveNext/resolvePrev.
+   * Always a sanitized permutation of the current library; repaired in place
+   * when the library grew or shrank behind our back.
+   */
+  function shuffledOrderForUse() {
+    if (!state.shuffle) {
+      state.shuffledOrder = [];
+      return state.shuffledOrder;
+    }
+    if (state.tracks.length === 0) {
+      state.shuffledOrder = [];
+      return state.shuffledOrder;
+    }
+    state.shuffledOrder = completeShuffledOrder(state.shuffledOrder, state.tracks.length);
+    return state.shuffledOrder;
+  }
+
+  function normaliseRepeatMode(mode) {
+    return REPEAT_CYCLE.indexOf(mode) >= 0 ? mode : 'off';
+  }
+
+  function setShuffle(on, options) {
+    state.shuffle = on === true;
+    rebuildShuffledOrder();
+    syncShuffleUi();
+    if (!options || options.silent !== true) {
+      setStatus(state.shuffle ? SHUFFLE_ON : SHUFFLE_OFF, false);
+    }
+  }
+
+  function toggleShuffle() {
+    setShuffle(!state.shuffle);
+    return state.shuffle;
+  }
+
+  /** off -> all -> one -> off */
+  function setRepeatMode(mode, options) {
+    state.repeatMode = normaliseRepeatMode(mode);
+    syncRepeatUi();
+    if (!options || options.silent !== true) {
+      setStatus(REPEAT_STATUS[state.repeatMode], false);
+    }
+  }
+
+  function cycleRepeatMode() {
+    var position = REPEAT_CYCLE.indexOf(normaliseRepeatMode(state.repeatMode));
+    setRepeatMode(REPEAT_CYCLE[(position + 1) % REPEAT_CYCLE.length]);
+    return state.repeatMode;
+  }
+
+  function syncShuffleUi() {
+    var button = refs.shuffle;
+    if (!button) {
+      return;
+    }
+    toggleClass(button, 'is-active', state.shuffle);
+    if (typeof button.setAttribute === 'function') {
+      button.setAttribute('aria-pressed', state.shuffle ? 'true' : 'false');
+      button.setAttribute('aria-label', state.shuffle ? 'Shuffle on' : 'Shuffle off');
+    }
+    button.title = state.shuffle ? 'Shuffle on' : 'Shuffle off';
+  }
+
+  function syncRepeatUi() {
+    var button = refs.repeat;
+    if (!button) {
+      return;
+    }
+    var mode = normaliseRepeatMode(state.repeatMode);
+    // repeat-all and repeat-one both count as "repeat is on"; the extra
+    // .is-repeat-one class lets CSS badge the one-track mode.
+    toggleClass(button, 'is-active', mode !== 'off');
+    toggleClass(button, 'is-repeat-one', mode === 'one');
+    if (typeof button.setAttribute === 'function') {
+      button.setAttribute('aria-pressed', mode === 'off' ? 'false' : 'true');
+      button.setAttribute('aria-label', REPEAT_LABELS[mode]);
+      button.setAttribute('data-repeat-mode', mode);
+    }
+    button.title = REPEAT_LABELS[mode];
+  }
+
+  /* --- Play queue (upNext) and history ---------------------------------- */
+
+  /** The track record for an id, or null when it is no longer in the library. */
+  function trackById(id) {
+    var index = indexOfTrackId(id);
+    return index < 0 ? null : state.tracks[index];
+  }
+
+  /**
+   * recordPlayedTrack(trackId) — remember the track we are leaving, newest
+   * first, capped at HISTORY_LIMIT. A repeat-one restart of the same track is
+   * not a real transition, so an id that already sits on top is not repeated.
+   */
+  function recordPlayedTrack(trackId) {
+    var id = trackId ? String(trackId) : '';
+    if (!id || state.history[0] === id) {
+      return state.history;
+    }
+    state.history = core.recordHistory(state.history, id, core.HISTORY_LIMIT);
+    return state.history;
+  }
+
+  /**
+   * enqueueUpNext(trackId, position?) — put a track at the head of the queue
+   * ('next'), at the end (default) or at a numeric position. Ids that are
+   * already queued are ignored. Returns true when the queue changed.
+   */
+  function enqueueUpNext(trackId, position) {
+    var id = trackId && typeof trackId === 'object' ? trackId.id : trackId;
+    var next = core.enqueueTrack(state.upNext, id, position);
+    if (next.length === state.upNext.length) {
+      return false;
+    }
+    state.upNext = next;
+    return true;
+  }
+
+  /**
+   * playFromUpNext() — drain the play queue. Entries whose track has left the
+   * library are dropped instead of played. Returns true when a queued track
+   * was started (it becomes the current track through transitionTo).
+   */
+  function playFromUpNext() {
+    while (state.upNext.length > 0) {
+      var step = core.dequeueTrack(state.upNext);
+      state.upNext = step.upNext;
+      var track = trackById(step.trackId);
+      if (track) {
+        transitionTo(track);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * playFromHistory() — manual previous is history-aware: the most recent
+   * entry is the track we came from. Stale ids (removed tracks) and the
+   * current track are skipped. Returns true when a track was started.
+   */
+  function playFromHistory() {
+    while (state.history.length > 0) {
+      var step = core.popHistory(state.history);
+      state.history = step.history;
+      var track = trackById(step.trackId);
+      if (track && track.id !== activeTrackId) {
+        transitionTo(track);
+        return true;
+      }
+    }
+    return false;
   }
 
   /* --- Playback: the primary audio element ------------------------------ */
@@ -1006,8 +1265,9 @@
   }
 
   /**
-   * The track ended. Basic transport for now: play the next track, or stop.
-   * (T5 replaces the resolution with upNext + repeat/shuffle.)
+   * The track ended. Natural advance: remember what just played, drain the
+   * play queue, then let repeat/shuffle resolution pick the next track
+   * (repeat-one restarts the same track, repeat-all wraps, otherwise stop).
    */
   function onAudioEnded(audioEl) {
     if (!isActiveAudio(audioEl)) {
@@ -1015,13 +1275,7 @@
     }
     state.isPlaying = false;
     updatePlayStateUi();
-
-    var next = resolveNextIndex(false);
-    if (next < 0) {
-      setStatus('End of playlist.', false);
-      return;
-    }
-    transitionTo(state.tracks[next]);
+    advanceToNext('ended');
   }
 
   /**
@@ -1054,6 +1308,8 @@
       length: state.tracks.length,
       repeatMode: state.repeatMode,
       shuffle: state.shuffle,
+      shuffledOrder: shuffledOrderForUse(),
+      // Manual next never replays the current track, even with repeat-one.
       allowRepeatOne: manual !== true
     });
   }
@@ -1063,30 +1319,59 @@
       index: state.currentIndex,
       length: state.tracks.length,
       repeatMode: state.repeatMode,
-      shuffle: state.shuffle
+      shuffle: state.shuffle,
+      shuffledOrder: shuffledOrderForUse()
     });
   }
 
-  function goToNext(manual) {
+  /**
+   * advanceToNext(source) — the one place that decides what plays next.
+   *
+   * source is 'ended' (natural end: repeat-one restarts the track) or
+   * 'manual' (#next: repeat-one is bypassed). The current track is recorded in
+   * history first, then the play queue is drained; only when it is empty does
+   * repeat/shuffle resolution get a say.
+   */
+  function advanceToNext(source) {
     if (!state.tracks.length) {
       setStatus(EMPTY_LIBRARY);
       return false;
     }
-    var index = resolveNextIndex(manual);
+
+    var current = currentTrack();
+    recordPlayedTrack(current ? current.id : null);
+
+    if (playFromUpNext()) {
+      return true;
+    }
+
+    var index = resolveNextIndex(source !== 'ended');
     if (index < 0) {
-      setStatus('End of playlist.');
+      setStatus('End of playlist.', false);
       return false;
     }
     transitionTo(state.tracks[index]);
     return true;
   }
 
+  function goToNext(manual) {
+    return advanceToNext(manual === true ? 'manual' : 'ended');
+  }
+
+  /**
+   * Manual previous: history first (the track we came from), then the
+   * playlist order via resolvePrev. Repeat-one never replays here.
+   */
   function goToPrevious() {
     if (!state.tracks.length) {
       setStatus(EMPTY_LIBRARY);
       return false;
     }
-    // T12 checks history first; until then this is a plain playlist step.
+
+    if (playFromHistory()) {
+      return true;
+    }
+
     var index = resolvePrevIndex();
     if (index < 0) {
       setStatus('Start of playlist.');
@@ -1096,7 +1381,7 @@
     return true;
   }
 
-  /** Start from the head of the playlist (or the shuffle head, once T5 lands). */
+  /** Start from the head of the playlist (or the head of the shuffled run). */
   function startPlayback() {
     var index = resolveNextIndex(false);
     if (index < 0) {
@@ -1198,6 +1483,26 @@
     syncVolumeUi();
     updatePlayStateUi();
     resetSeekUi(null);
+  }
+
+  /** Shuffle and repeat toggles (state is refreshed silently on boot). */
+  function initShuffleRepeat() {
+    if (refs.shuffle) {
+      refs.shuffle.addEventListener('click', function () {
+        toggleShuffle();
+      });
+    }
+    if (refs.repeat) {
+      refs.repeat.addEventListener('click', function () {
+        cycleRepeatMode();
+      });
+    }
+
+    state.shuffle = state.shuffle === true;
+    state.repeatMode = normaliseRepeatMode(state.repeatMode);
+    rebuildShuffledOrder();
+    syncShuffleUi();
+    syncRepeatUi();
   }
 
   /* --- Import wiring ---------------------------------------------------- */
@@ -1373,6 +1678,8 @@
     refs.playPause = byId('play-pause');
     refs.prev = byId('prev');
     refs.next = byId('next');
+    refs.shuffle = byId('shuffle');
+    refs.repeat = byId('repeat');
     refs.seek = byId('seek');
     refs.currentTime = byId('current-time');
     refs.duration = byId('duration');
@@ -1392,6 +1699,17 @@
    *   - bindAudioEvents(el) / unbindAudioEvents(el) attach/remove the transport
    *     listeners, so a temporary second element can be bound safely.
    *   - getCurrentAudio() creates the primary element lazily on first use.
+   *
+   * Shuffle/repeat/queue hooks:
+   *   - state.shuffle / state.repeatMode are the source of truth; change them
+   *     through setShuffle()/setRepeatMode() so the UI and shuffledOrder follow
+   *     (T6 restores the persisted values through the same two functions, then
+   *     calls rebuildShuffledOrder() once the library has loaded).
+   *   - rebuildShuffledOrder() must run after every library mutation
+   *     (import/clear/load/remove/reorder); resolve-time sanitization makes it
+   *     a safety net rather than the only defence against stale indices.
+   *   - state.upNext / state.history are plain arrays of track ids; T12 renders
+   *     them, enqueueUpNext() feeds the queue and the transport drains it.
    */
   var appApi = {
     state: state,
@@ -1421,7 +1739,24 @@
       transitionTo(track);
       return true;
     },
-    updateActiveRow: updateActiveRow
+    updateActiveRow: updateActiveRow,
+    // shuffle / repeat
+    setShuffle: setShuffle,
+    toggleShuffle: toggleShuffle,
+    setRepeatMode: setRepeatMode,
+    cycleRepeatMode: cycleRepeatMode,
+    syncShuffleUi: syncShuffleUi,
+    syncRepeatUi: syncRepeatUi,
+    rebuildShuffledOrder: rebuildShuffledOrder,
+    shuffledOrderForUse: shuffledOrderForUse,
+    sanitizeShuffledOrder: sanitizeShuffledOrder,
+    // queue / history
+    enqueueUpNext: enqueueUpNext,
+    recordPlayedTrack: recordPlayedTrack,
+    playFromUpNext: playFromUpNext,
+    playFromHistory: playFromHistory,
+    advanceToNext: advanceToNext,
+    trackById: trackById
   };
 
   function init() {
@@ -1429,6 +1764,7 @@
     cacheRefs();
     initQueuePanel();
     initPlayback();
+    initShuffleRepeat();
     initImport();
     renderPlaylist();
     if (typeof window !== 'undefined') {

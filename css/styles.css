@@ -688,6 +688,7 @@ html.is-dragging-files .playlist-scroll {
 .transport-button {
   display: inline-grid;
   place-items: center;
+  position: relative;
   width: 36px;
   height: 36px;
   padding: 0;
@@ -730,6 +731,19 @@ html.is-dragging-files .playlist-scroll {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* Repeat-one is still "on", but it gets a small badge so all/one/off differ. */
+.transport-button.is-repeat-one::after {
+  content: "1";
+  position: absolute;
+  top: 0;
+  right: 1px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent);
+  pointer-events: none;
 }
 
 .icon-pause,
