@@ -21,8 +21,9 @@
  *     AnalyserNode visualizer
  *   - playlist editing: drag reordering, per-row removal, the search filter and
  *     .m3u import/export
- * Later tasks add the queue panel UI, sortable columns/density and the
- * crossfade.
+ *   - the play queue panel: play-next on every row, the "up next" list and the
+ *     history list, both rendered from the in-memory queue state
+ * Later tasks add sortable columns/density and the crossfade.
  */
 (function () {
   'use strict';
@@ -104,6 +105,9 @@
   /** How many missing file names #status shows before it counts the rest. */
   var M3U_UNMATCHED_PREVIEW = 3;
 
+  /** The #queue-toggle label; the queued count is appended while it is not 0. */
+  var QUEUE_TOGGLE_LABEL = 'Queue';
+
   /** ArrowLeft/ArrowRight jump this many seconds (see mapKeyToAction). */
   var SEEK_STEP_SECONDS = 5;
 
@@ -155,7 +159,7 @@
   };
 
   var refs = {}; // cached elements, filled in by init()
-  var rowByTrackId = {}; // track id -> {row, titleEl, artistEl, durationEl, removeEl}
+  var rowByTrackId = {}; // track id -> {row, titleEl, artistEl, durationEl, playNextEl, removeEl}
   var probeQueue = []; // tracks waiting for a duration probe
   var probesRunning = 0;
   /** True when a probe learned a duration that is not in the stored copy yet. */
@@ -691,11 +695,12 @@
   }
 
   /**
-   * buildTrackRow(track, index) -> {row, titleEl, artistEl, durationEl, removeEl}
+   * buildTrackRow(track, index) -> {row, titleEl, artistEl, durationEl,
+   *                                 playNextEl, removeEl}
    * Built with createElement + textContent (never innerHTML) so file names
    * cannot inject markup. The row is draggable (see initPlaylistEditing) and
-   * carries its own .remove-track action; the .play-next button is added by the
-   * play-queue task.
+   * carries its own .play-next / .remove-track actions; both are handled by
+   * delegation on #playlist (onPlaylistActionClick).
    */
   function buildTrackRow(track, index) {
     var row = document.createElement('li');
@@ -731,6 +736,17 @@
     var actionsEl = document.createElement('span');
     actionsEl.className = 'track-actions';
 
+    // Queue this track without starting it: the click handler only touches the
+    // in-memory play queue (enqueueUpNext), never the transport.
+    var playNextEl = document.createElement('button');
+    playNextEl.className = 'row-action play-next';
+    playNextEl.setAttribute('type', 'button');
+    playNextEl.setAttribute('data-track-id', track.id);
+    playNextEl.setAttribute('aria-label', 'Play next: ' + displayTitle(track));
+    playNextEl.title = 'Play next';
+    playNextEl.textContent = '+';
+    actionsEl.appendChild(playNextEl);
+
     var removeEl = document.createElement('button');
     removeEl.className = 'row-action remove-track';
     removeEl.setAttribute('type', 'button');
@@ -750,6 +766,7 @@
       titleEl: titleEl,
       artistEl: artistEl,
       durationEl: durationEl,
+      playNextEl: playNextEl,
       removeEl: removeEl
     };
   }
@@ -1020,6 +1037,9 @@
         return entry !== id;
       });
       changed = true;
+    }
+    if (changed) {
+      renderQueuePanel(); // a stale id must not linger in the queue panel
     }
     return changed;
   }
@@ -1576,22 +1596,32 @@
   /* --- Playlist editing wiring ------------------------------------------ */
 
   /**
-   * The remove action lives on the list (delegation) like row selection, so a
-   * re-render never leaves a stale listener behind. The playback handler runs
-   * first and already ignores .remove-track clicks.
+   * The row actions (play-next, remove) live on the list (delegation) like row
+   * selection, so a re-render never leaves a stale listener behind. The
+   * playback handler runs first and already ignores clicks on them.
    */
   function onPlaylistActionClick(event) {
     var target = event ? event.target : null;
     if (!target || typeof target.closest !== 'function') {
       return false;
     }
-    var action = target.closest('.remove-track');
-    if (!action) {
+
+    var queueAction = target.closest('.play-next');
+    if (queueAction) {
+      return playNextTrack(trackIdFromAction(queueAction));
+    }
+
+    var removeAction = target.closest('.remove-track');
+    if (!removeAction) {
       return false;
     }
+    return removeTrackById(trackIdFromAction(removeAction));
+  }
+
+  /** The track id an action button belongs to (its row first, then itself). */
+  function trackIdFromAction(action) {
     var row = rowFromTarget(action);
-    var id = (row && row.getAttribute('data-track-id')) || action.getAttribute('data-track-id');
-    return removeTrackById(id);
+    return (row && row.getAttribute('data-track-id')) || action.getAttribute('data-track-id');
   }
 
   function initPlaylistEditing() {
@@ -1771,6 +1801,7 @@
    * recordPlayedTrack(trackId) — remember the track we are leaving, newest
    * first, capped at HISTORY_LIMIT. A repeat-one restart of the same track is
    * not a real transition, so an id that already sits on top is not repeated.
+   * The history list in the queue panel is repainted.
    */
   function recordPlayedTrack(trackId) {
     var id = trackId ? String(trackId) : '';
@@ -1778,13 +1809,15 @@
       return state.history;
     }
     state.history = core.recordHistory(state.history, id, core.HISTORY_LIMIT);
+    renderQueuePanel();
     return state.history;
   }
 
   /**
    * enqueueUpNext(trackId, position?) — put a track at the head of the queue
    * ('next'), at the end (default) or at a numeric position. Ids that are
-   * already queued are ignored. Returns true when the queue changed.
+   * already queued are ignored. Returns true when the queue changed; the
+   * "up next" list is repainted whenever it does.
    */
   function enqueueUpNext(trackId, position) {
     var id = trackId && typeof trackId === 'object' ? trackId.id : trackId;
@@ -1793,7 +1826,43 @@
       return false;
     }
     state.upNext = next;
+    renderQueuePanel();
     return true;
+  }
+
+  /**
+   * playNextTrack(trackId) — the #playlist .play-next action. It only feeds the
+   * play queue: playback does not start, the current track does not change and
+   * no audio element is created. Returns true when the queue changed.
+   */
+  function playNextTrack(trackId) {
+    var id = trackId && typeof trackId === 'object' ? trackId.id : trackId;
+    var track = trackById(id);
+    if (!track) {
+      return false; // a stale row: that track has left the library
+    }
+    if (!enqueueUpNext(track.id, 'next')) {
+      setStatus('"' + displayTitle(track) + '" is already in the play queue.', false);
+      return false;
+    }
+    setStatus('"' + displayTitle(track) + '" will play next.', false);
+    return true;
+  }
+
+  /**
+   * clearPlayQueue() — the #clear-queue action: forget the queued tracks. The
+   * history is left alone (it is a record of what played, not a queue) and the
+   * current track keeps playing. Returns how many entries were dropped.
+   */
+  function clearPlayQueue() {
+    var dropped = state.upNext.length;
+    state.upNext = [];
+    renderQueuePanel();
+    setStatus(
+      dropped ? 'Cleared ' + countLabel(dropped, 'queued track') + '.' : 'The play queue is already empty.',
+      false
+    );
+    return dropped;
   }
 
   /**
@@ -1802,16 +1871,19 @@
    * was started (it becomes the current track through transitionTo).
    */
   function playFromUpNext() {
+    var played = false;
     while (state.upNext.length > 0) {
       var step = core.dequeueTrack(state.upNext);
       state.upNext = step.upNext;
       var track = trackById(step.trackId);
       if (track) {
         transitionTo(track);
-        return true;
+        played = true;
+        break;
       }
     }
-    return false;
+    renderQueuePanel(); // the queue shrank, whether or not it held a live track
+    return played;
   }
 
   /**
@@ -1820,16 +1892,19 @@
    * current track are skipped. Returns true when a track was started.
    */
   function playFromHistory() {
+    var played = false;
     while (state.history.length > 0) {
       var step = core.popHistory(state.history);
       state.history = step.history;
       var track = trackById(step.trackId);
       if (track && track.id !== activeTrackId) {
         transitionTo(track);
-        return true;
+        played = true;
+        break;
       }
     }
-    return false;
+    renderQueuePanel();
+    return played;
   }
 
   /* --- Playback: the primary audio element ------------------------------ */
@@ -3711,6 +3786,7 @@
 
     rebuildShuffledOrder();
     renderPlaylist();
+    renderQueuePanel();
     updateNowPlaying(null);
     updatePlayStateUi();
     resetSeekUi(null);
@@ -4225,6 +4301,13 @@
 
   /* --- Queue panel ------------------------------------------------------ */
 
+  /**
+   * The play queue panel is a pure view of state.upNext / state.history: every
+   * mutation of either array (enqueue, dequeue, history record/pop, prune,
+   * clear) repaints the two lists through renderQueuePanel(). Nothing in the
+   * panel is persisted — both arrays start empty on every page load.
+   */
+
   function isQueuePanelOpen() {
     return !!refs.queuePanel && !refs.queuePanel.hidden;
   }
@@ -4238,6 +4321,76 @@
     if (refs.queueToggle.classList) {
       refs.queueToggle.classList.toggle('is-active', open);
     }
+  }
+
+  /** One list item: the track title over its artist (both ellipsised by CSS). */
+  function buildQueueItem(track) {
+    var item = document.createElement('li');
+    item.className = 'queue-item';
+    item.setAttribute('data-track-id', track.id);
+    item.title = track.name || displayTitle(track);
+
+    var titleEl = document.createElement('span');
+    titleEl.className = 'queue-item-title';
+    titleEl.textContent = displayTitle(track);
+
+    var artistEl = document.createElement('span');
+    artistEl.className = 'queue-item-artist';
+    artistEl.textContent = displayArtist(track);
+
+    item.appendChild(titleEl);
+    item.appendChild(artistEl);
+    return item;
+  }
+
+  /**
+   * renderQueueList(list, ids, emptyNote) -> visible item count
+   *
+   * Rebuilds one list from a snapshot of ids. Ids whose track has left the
+   * library are skipped rather than rendered as ghosts (removal prunes them,
+   * but a stale id must never break the render), and the placeholder note is
+   * hidden as soon as the list has something in it.
+   */
+  function renderQueueList(list, ids, emptyNote) {
+    if (!list) {
+      return 0;
+    }
+    var source = Array.isArray(ids) ? ids.slice() : [];
+    var nodes = [];
+    for (var i = 0; i < source.length; i += 1) {
+      var track = trackById(source[i]);
+      if (track) {
+        nodes.push(buildQueueItem(track));
+      }
+    }
+    replaceChildren(list, nodes);
+    if (typeof list.setAttribute === 'function') {
+      list.setAttribute('data-count', String(nodes.length));
+    }
+    if (emptyNote) {
+      emptyNote.hidden = nodes.length > 0;
+    }
+    return nodes.length;
+  }
+
+  /** The queue toggle carries the queued count ("Queue (2)"). */
+  function updateQueueToggle() {
+    if (!refs.queueToggle) {
+      return;
+    }
+    var queued = state.upNext.length;
+    refs.queueToggle.textContent = queued ? QUEUE_TOGGLE_LABEL + ' (' + queued + ')' : QUEUE_TOGGLE_LABEL;
+  }
+
+  /**
+   * renderQueuePanel() — repaint #up-next-list and #history-list from the
+   * in-memory queue state. Cheap (a handful of <li>s) and safe to call often:
+   * it never touches playback, the library or storage.
+   */
+  function renderQueuePanel() {
+    renderQueueList(refs.upNextList, state.upNext, refs.queueEmptyUpNext);
+    renderQueueList(refs.historyList, state.history, refs.queueEmptyHistory);
+    updateQueueToggle();
   }
 
   function onDocumentKeydown(event) {
@@ -4261,7 +4414,14 @@
       setQueuePanelOpen(!isQueuePanelOpen());
     });
 
+    if (refs.clearQueue) {
+      refs.clearQueue.addEventListener('click', function () {
+        clearPlayQueue();
+      });
+    }
+
     document.addEventListener('keydown', onDocumentKeydown);
+    renderQueuePanel(); // both lists start empty
   }
 
   /* --- Media Session (best effort, optional) ---------------------------- */
@@ -4508,6 +4668,12 @@
     refs.status = byId('status');
     refs.queueToggle = byId('queue-toggle');
     refs.queuePanel = byId('queue-panel');
+    refs.upNextList = byId('up-next-list');
+    refs.historyList = byId('history-list');
+    refs.clearQueue = byId('clear-queue');
+    // The two placeholders are the only panel nodes without ids.
+    refs.queueEmptyUpNext = queryOrNull('[data-queue-empty="up-next"]');
+    refs.queueEmptyHistory = queryOrNull('[data-queue-empty="history"]');
     // Header actions
     refs.clear = byId('clear');
     refs.clearSiteData = byId('clear-site-data');
@@ -4553,8 +4719,13 @@
    *   - rebuildShuffledOrder() must run after every library mutation
    *     (import/clear/load/remove/reorder); resolve-time sanitization makes it
    *     a safety net rather than the only defence against stale indices.
-   *   - state.upNext / state.history are plain arrays of track ids; T12 renders
-   *     them, enqueueUpNext() feeds the queue and the transport drains it.
+   *   - state.upNext / state.history are plain arrays of track ids (both reset
+   *     on reload — nothing in the queue panel is persisted). The panel is a
+   *     pure view: renderQueuePanel() repaints #up-next-list and #history-list
+   *     and is called by every mutation (enqueueUpNext, recordPlayedTrack,
+   *     playFromUpNext, playFromHistory, pruneTrackFromQueue, clearPlayQueue,
+   *     clearLibrary). playNextTrack(id) is the row's .play-next action and
+   *     never starts playback or changes the current track.
    *
    * Settings/persistence hooks:
    *   - saveSettings() is called by every control that changes a persisted value
@@ -4658,11 +4829,18 @@
     sanitizeShuffledOrder: sanitizeShuffledOrder,
     // queue / history
     enqueueUpNext: enqueueUpNext,
+    playNextTrack: playNextTrack,
+    clearPlayQueue: clearPlayQueue,
     recordPlayedTrack: recordPlayedTrack,
     playFromUpNext: playFromUpNext,
     playFromHistory: playFromHistory,
     advanceToNext: advanceToNext,
     trackById: trackById,
+    // queue panel (a view of state.upNext / state.history)
+    renderQueuePanel: renderQueuePanel,
+    buildQueueItem: buildQueueItem,
+    isQueuePanelOpen: isQueuePanelOpen,
+    setQueuePanelOpen: setQueuePanelOpen,
     // settings persistence
     readStoredSettings: readStoredSettings,
     currentSettings: currentSettings,

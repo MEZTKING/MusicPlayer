@@ -464,6 +464,16 @@ function createDocument() {
     doc.documentElement.appendChild(text);
   }
 
+  // The queue panel's "nothing queued / nothing played" notes are found by
+  // data attribute (they have no ids), so create them from the markup too.
+  const panel = doc.elementsById.get('queue-panel');
+  for (const match of html.matchAll(/data-queue-empty="([^"]+)"/g)) {
+    const note = doc.createElement('p');
+    note.className = 'queue-empty';
+    note.setAttribute('data-queue-empty', match[1]);
+    (panel || doc.documentElement).appendChild(note);
+  }
+
   return doc;
 }
 
@@ -1479,6 +1489,32 @@ function meterFill(harness) {
 
 function meterText(harness) {
   return harness.doc.querySelector('[data-meter-text]');
+}
+
+/* --- Helpers for the play-queue panel (T12) tests ---------------------- */
+
+/** The track titles rendered in #up-next-list / #history-list, top to bottom. */
+function queueTitles(harness, listId) {
+  return harness
+    .byId(listId)
+    .children.map((item) => item.querySelector('.queue-item-title').textContent);
+}
+
+/** The artist lines rendered in one of the two queue lists. */
+function queueArtists(harness, listId) {
+  return harness
+    .byId(listId)
+    .children.map((item) => item.querySelector('.queue-item-artist').textContent);
+}
+
+/** The "nothing queued / nothing played" note for one queue column. */
+function queueEmptyNote(harness, which) {
+  return harness.doc.querySelector('[data-queue-empty="' + which + '"]');
+}
+
+/** Click a row's .play-next button through the delegated #playlist listener. */
+function clickPlayNext(harness, index) {
+  return clickRow(harness, index, '.play-next');
 }
 
 /* --- Helpers for the playlist-editing (T11) tests ---------------------- */
@@ -2962,6 +2998,274 @@ test('queue: manual next with nothing selected starts at the head', () => {
   assert.equal(harness.app.state.currentIndex, 0);
   assert.equal(primaryAudio(harness).src, tracks[0].url);
   assert.deepEqual(Array.from(harness.app.state.history), [], 'nothing was left behind');
+});
+
+/* =========================================================================
+ * Play queue panel (T12): .play-next, up next / history lists, clear queue
+ * ====================================================================== */
+
+test('queue panel: the lists start empty and both placeholders are visible', () => {
+  const harness = createSandbox();
+
+  assert.equal(harness.byId('queue-panel').hidden, true, 'the panel starts collapsed');
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.deepEqual(queueTitles(harness, 'history-list'), []);
+  assert.equal(queueEmptyNote(harness, 'up-next').hidden, false);
+  assert.equal(queueEmptyNote(harness, 'history').hidden, false);
+  assert.equal(harness.byId('queue-toggle').textContent, 'Queue');
+});
+
+test('queue panel: every row carries a .play-next action', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  const buttons = rows(harness).map((row) => row.querySelector('.play-next'));
+  assert.equal(buttons.length, 2, 'one action per row');
+  for (const [index, button] of buttons.entries()) {
+    assert.equal(button.getAttribute('type'), 'button');
+    assert.equal(button.getAttribute('data-track-id'), rowIds(harness)[index]);
+    assert.match(button.getAttribute('aria-label'), /^Play next: /);
+    assert.equal(button.title, 'Play next');
+  }
+});
+
+test('queue panel: play-next enqueues without playing or selecting the track', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  clickPlayNext(harness, 2);
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), [tracks[2].id]);
+  assert.equal(harness.app.state.currentIndex, -1, 'no current track is chosen');
+  assert.equal(primaryAudio(harness), null, 'no playback element is created');
+  assert.equal(harness.audios.every((audio) => audio.playCalls === 0), true, 'nothing was played');
+  // The fake DOM does not parse text nodes from index.html, so the player-bar
+  // placeholder remains the harness initial value (empty) until a track is
+  // selected. The important part is that play-next did not change it.
+  assert.equal(harness.byId('now-title').textContent, '');
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), ['c']);
+  assert.deepEqual(queueArtists(harness, 'up-next-list'), ['Unknown artist']);
+  assert.equal(queueEmptyNote(harness, 'up-next').hidden, true, 'the note hides once something is queued');
+  assert.equal(harness.byId('queue-toggle').textContent, 'Queue (1)');
+  assert.match(harness.byId('status').textContent, /"c" will play next/);
+});
+
+test('queue panel: play-next leaves the current track and the element alone', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const src = audio.src;
+  const playCalls = audio.playCalls;
+
+  clickPlayNext(harness, 2);
+
+  assert.equal(audio.src, src, 'the element keeps playing the same track');
+  assert.equal(audio.playCalls, playCalls, 'no new play() was requested');
+  assert.equal(audio.paused, false);
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(rows(harness)[0].classList.contains('is-current'), true);
+  assert.equal(harness.byId('now-title').textContent, 'a');
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), ['c']);
+});
+
+test('queue panel: queueing the same track twice is reported, not duplicated', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  clickPlayNext(harness, 1);
+  clickPlayNext(harness, 1);
+
+  assert.equal(harness.byId('up-next-list').children.length, 1);
+  assert.match(harness.byId('status').textContent, /already in the play queue/);
+});
+
+test('queue panel: next plays the queued track, then empties it and fills history', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  clickPlayNext(harness, 2);
+
+  clickById(harness, 'next');
+
+  assert.equal(harness.app.state.currentIndex, 2, 'the queued track wins over b');
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.equal(queueEmptyNote(harness, 'up-next').hidden, false, 'the placeholder comes back');
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a']);
+  assert.equal(queueEmptyNote(harness, 'history').hidden, true);
+  assert.equal(harness.byId('queue-toggle').textContent, 'Queue');
+});
+
+test('queue panel: a natural end drains the queue and records history', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  clickPlayNext(harness, 1); // b is queued behind a
+
+  audio.ended = true;
+  audio.paused = true;
+  audio.emit('ended');
+
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a']);
+});
+
+test('queue panel: manual prev walks the history list back and repaints it', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  clickById(harness, 'next'); // a -> b, history [a]
+  clickById(harness, 'next'); // b -> c, history [b, a]
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['b', 'a']);
+
+  clickById(harness, 'prev');
+
+  assert.equal(harness.app.state.currentIndex, 1, 'history wins over "the row before c"');
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a'], 'the popped entry left the list');
+});
+
+test('queue panel: a queued jump can be undone with prev', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  clickPlayNext(harness, 2);
+  clickById(harness, 'next');
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a']);
+
+  clickById(harness, 'prev');
+
+  assert.equal(harness.app.state.currentIndex, 0, 'not b — the track we jumped from');
+  assert.deepEqual(queueTitles(harness, 'history-list'), []);
+});
+
+test('queue panel: #clear-queue empties up next and keeps the history', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3']);
+  clickRow(harness, 0);
+  clickById(harness, 'next'); // history: [a]
+  clickPlayNext(harness, 2);
+  clickPlayNext(harness, 3);
+  assert.equal(harness.byId('up-next-list').children.length, 2);
+
+  const audio = primaryAudio(harness);
+  const src = audio.src;
+  clickById(harness, 'clear-queue');
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), []);
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.equal(queueEmptyNote(harness, 'up-next').hidden, false);
+  assert.deepEqual(Array.from(harness.app.state.history), [harness.app.state.tracks[0].id]);
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a'], 'the history survives');
+  assert.equal(audio.src, src, 'playback is untouched');
+  assert.equal(audio.paused, false);
+  assert.match(harness.byId('status').textContent, /Cleared 2 queued tracks/);
+});
+
+test('queue panel: #clear-queue on an empty queue says so', () => {
+  const harness = createSandbox();
+
+  clickById(harness, 'clear-queue');
+
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.match(harness.byId('status').textContent, /already empty/);
+});
+
+test('queue panel: removing a queued track prunes the panel', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickPlayNext(harness, 1);
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), ['b']);
+
+  clickRow(harness, 1, '.remove-track');
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), []);
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.equal(queueEmptyNote(harness, 'up-next').hidden, false);
+});
+
+test('queue panel: stale ids are never rendered as ghosts', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  harness.app.state.upNext = ['gone', harness.app.state.tracks[1].id];
+  harness.app.renderQueuePanel();
+
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), ['b']);
+  assert.equal(harness.byId('up-next-list').getAttribute('data-count'), '1');
+});
+
+test('queue panel: the toggle expands and collapses it, Escape closes it', () => {
+  const harness = createSandbox();
+  const panel = harness.byId('queue-panel');
+  const toggle = harness.byId('queue-toggle');
+
+  clickById(harness, 'queue-toggle');
+  assert.equal(panel.hidden, false);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.classList.contains('is-active'), true);
+
+  clickById(harness, 'queue-toggle');
+  assert.equal(panel.hidden, true);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+
+  clickById(harness, 'queue-toggle');
+  pressKey(harness, 'Escape');
+  assert.equal(panel.hidden, true, 'Escape collapses the panel again');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+});
+
+test('queue panel: the queue and history reset on reload', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  clickPlayNext(harness, 2);
+  clickById(harness, 'next'); // history: [a]
+  assert.equal(harness.byId('up-next-list').children.length, 0);
+  assert.deepEqual(queueTitles(harness, 'history-list'), ['a']);
+  await settle();
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+
+  assert.equal(next.app.state.tracks.length, 3, 'the library itself is restored');
+  assert.deepEqual(Array.from(next.app.state.upNext), []);
+  assert.deepEqual(Array.from(next.app.state.history), []);
+  assert.deepEqual(queueTitles(next, 'up-next-list'), []);
+  assert.deepEqual(queueTitles(next, 'history-list'), []);
+  assert.equal(queueEmptyNote(next, 'up-next').hidden, false);
+  assert.equal(queueEmptyNote(next, 'history').hidden, false);
+});
+
+test('queue panel: a cleared library empties the panel too', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  clickPlayNext(harness, 2);
+  clickById(harness, 'next');
+  assert.equal(harness.byId('history-list').children.length, 1);
+
+  clickById(harness, 'clear');
+
+  assert.deepEqual(queueTitles(harness, 'up-next-list'), []);
+  assert.deepEqual(queueTitles(harness, 'history-list'), []);
+  assert.equal(harness.byId('queue-toggle').textContent, 'Queue');
+});
+
+test('js/app.js renders the queue panel from the in-memory queue state', () => {
+  assert.match(appSource, /function renderQueuePanel\(\)/, 'one renderer for both lists');
+  assert.match(appSource, /renderQueueList\(refs\.upNextList, state\.upNext/, 'up next comes from state.upNext');
+  assert.match(appSource, /renderQueueList\(refs\.historyList, state\.history/, 'history comes from state.history');
+  assert.match(appSource, /refs\.clearQueue\.addEventListener\('click'/, '#clear-queue is wired');
+  assert.match(appSource, /closest\('\.play-next'\)/, 'rows carry a play-next action');
+  assert.match(appSource, /function playNextTrack\(/, 'play-next only feeds the queue');
+  assert.ok(
+    !/localStorage[\s\S]{0,200}upNext/.test(appSource),
+    'the play queue is never persisted'
+  );
 });
 
 /* =========================================================================
