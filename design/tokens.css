@@ -1,5 +1,40 @@
-/* The look: Record Shop Sleeve. Made by Roundtable from design/DESIGN.md: use only these tokens. */
-@import url("https://fonts.googleapis.com/css2?family=Fraunces:wght@500;700&family=Instrument+Sans:wght@400;600&display=swap");
+/* The look: Record Shop Sleeve. Made by Roundtable from design/DESIGN.md: use only these tokens.
+   Loaded before css/styles.css so the app's own custom properties can point at these values.
+   Every colour, font and corner in the app comes from this file; no other stylesheet
+   writes a colour code or a font name of its own. */
+
+/* --------------------------------------------------------------------------
+   Typefaces — self-hosted, latin subset.
+   The app promises zero runtime network requests, so the .woff2 binaries live
+   under fonts/ and are referenced with relative urls: nothing is fetched from
+   a CDN, and the page still renders offline and straight from a local file.
+   Both families are variable fonts, so one file per style covers every weight
+   the design uses (Fraunces 500/700, Instrument Sans 400/500/600).
+   -------------------------------------------------------------------------- */
+
+@font-face {
+  font-family: "Fraunces";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/fraunces-latin.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Fraunces";
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("../fonts/fraunces-latin-italic.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Instrument Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../fonts/instrument-sans-latin.woff2") format("woff2");
+}
 
 :root {
   color-scheme: light dark;
@@ -14,6 +49,14 @@
   --font-display: Fraunces, Georgia, serif;
   --font-body: "Instrument Sans", system-ui, sans-serif;
   --radius: 4px;
+
+  /* Derived tokens: the app has states the eight palette colours do not cover.
+     Each one is mixed from the palette above, so this file stays the only
+     place a colour is defined and there is still just one accent hue. */
+  --color-accent-soft: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  --color-danger: color-mix(in srgb, var(--color-accent) 82%, var(--color-text));
+  --color-danger-soft: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  --color-focus: var(--color-text);
 }
 
 @media (prefers-color-scheme: dark) {

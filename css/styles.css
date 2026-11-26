@@ -1,55 +1,47 @@
 /* ==========================================================================
-   Music Player — flat, minimal player shell
-   Light theme by default, dark theme via prefers-color-scheme.
+   Music Player — Record Shop Sleeve
+   Warm paper / ink palette, Fraunces display type and Instrument Sans UI type.
+
+   Every colour, font and corner comes from design/tokens.css, which is linked
+   first in index.html. This file only *aliases* those tokens onto the custom
+   property names the app has always used (--bg, --accent, --danger, --focus…)
+   and adds layout values the design system does not define (gaps, sizes).
+   Both themes therefore come straight from the token file:
+   @media (prefers-color-scheme: dark) lives there, nothing here to override.
    ========================================================================== */
 
 :root {
   color-scheme: light dark;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
+  /* Type. --font-display (Fraunces) and --font-body (Instrument Sans) are
+     declared in design/tokens.css; --font-sans is the body stack the app uses. */
+  --font-sans: var(--font-body);
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
-  /* Light palette */
-  --bg: #f4f5f7;
-  --surface: #ffffff;
-  --surface-2: #eceef2;
-  --surface-3: #dfe3ea;
-  --border: #d6dae1;
-  --text: #15171c;
-  --text-muted: #5b626d;
-  --accent: #2f6fed;
-  --accent-soft: rgba(47, 111, 237, 0.12);
-  --accent-text: #ffffff;
-  --danger: #bb3227;
-  --danger-soft: rgba(187, 50, 39, 0.1);
-  --focus: #2f6fed;
+  /* Palette aliases (warm paper in light, warm ink in dark). */
+  --bg: var(--color-background);
+  --surface: var(--color-surface);
+  --surface-2: color-mix(in srgb, var(--color-surface) 84%, var(--color-groove-line));
+  --surface-3: color-mix(in srgb, var(--color-surface) 68%, var(--color-groove-line));
+  --border: var(--color-groove-line);
+  --text: var(--color-text);
+  --text-muted: var(--color-muted);
+  --accent: var(--color-accent);
+  --accent-soft: var(--color-accent-soft);
+  --accent-text: var(--color-accent-text);
+  --danger: var(--color-danger);
+  --danger-soft: var(--color-danger-soft);
+  --focus: var(--color-focus);
 
-  --radius: 12px;
-  --radius-sm: 8px;
-  --radius-pill: 999px;
+  /* Corners. The design allows one 4px radius (--radius in design/tokens.css)
+     and nothing rounds further except the vinyl disc, which draws its own
+     circle — so there are no pills in this look. */
+  --radius-sm: max(0px, calc(var(--radius) - 2px));
+  --radius-pill: var(--radius);
+
   --gap: 12px;
-
   --player-height: 132px;
-  --transition: 120ms ease;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1115;
-    --surface: #171a21;
-    --surface-2: #1e222b;
-    --surface-3: #272c37;
-    --border: #2c313c;
-    --text: #eef1f6;
-    --text-muted: #9aa3b2;
-    --accent: #6f9bff;
-    --accent-soft: rgba(111, 155, 255, 0.18);
-    --accent-text: #0b1020;
-    --danger: #ff7b6b;
-    --danger-soft: rgba(255, 123, 107, 0.16);
-    --focus: #8fb4ff;
-  }
+  --transition: 160ms ease;
 }
 
 /* --------------------------------------------------------------------------
@@ -85,6 +77,9 @@ h1,
 h2,
 h3 {
   margin: 0;
+  /* Display type: Fraunces for headings and display copy; everything else
+     (buttons, inputs, rows, queue entries) inherits Instrument Sans from body. */
+  font-family: var(--font-display);
   font-weight: 600;
 }
 
@@ -171,7 +166,7 @@ button {
 }
 
 .button.danger {
-  color: #fff;
+  color: var(--accent-text);
   background: var(--danger);
   border-color: var(--danger);
 }
@@ -354,7 +349,9 @@ input.visually-hidden:focus-visible + label.button {
   padding: 32px 20px;
   text-align: center;
   color: var(--text-muted);
+  font-family: var(--font-display);
   font-size: 14px;
+  font-weight: 400;
 }
 
 .empty-state strong {
@@ -614,7 +611,6 @@ html.is-dragging-files .playlist-scroll {
   flex-direction: column;
   background: var(--surface);
   border-top: 1px solid var(--border);
-  box-shadow: 0 -8px 24px rgba(9, 14, 26, 0.12);
 }
 
 .queue-panel[hidden] {
@@ -733,8 +729,8 @@ html.is-dragging-files .playlist-scroll {
   gap: var(--gap);
   padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
   background: var(--surface);
-  border-top: 1px solid var(--border);
-  box-shadow: 0 -6px 20px rgba(9, 14, 26, 0.08);
+  /* The design's 2px ink rule above the player bar (no shadows on UI chrome). */
+  border-top: 2px solid var(--text);
 }
 
 .player-now {
@@ -788,6 +784,7 @@ html.is-dragging-files .playlist-scroll {
 }
 
 .now-title {
+  font-family: var(--font-display);
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;

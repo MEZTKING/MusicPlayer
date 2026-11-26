@@ -1,9 +1,10 @@
 'use strict';
 
 /**
- * Static contract checks for the static shell: index.html, css/styles.css and
- * the classic script wiring. These tests parse the files as text so they run on
- * plain Node (20+) with no browser and no dependencies.
+ * Static contract checks for the static shell: index.html, the design tokens
+ * (design/tokens.css), the app stylesheet (css/styles.css) and the classic
+ * script wiring. These tests parse the files as text so they run on plain
+ * Node (20+) with no browser and no dependencies.
  */
 
 const test = require('node:test');
@@ -15,6 +16,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(ROOT, 'css/styles.css'), 'utf8');
+const tokens = fs.readFileSync(path.join(ROOT, 'design', 'tokens.css'), 'utf8');
 
 const REQUIRED_IDS = [
   'file-input',
@@ -75,8 +77,39 @@ function tagFor(id) {
   )[0];
 }
 
-test('shell files exist', () => {
-  for (const file of ['index.html', 'css/styles.css', 'js/player-core.js', 'js/app.js']) {
+/** Strip comments so prose can never satisfy a style assertion. */
+function stripComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+/**
+ * Declarations of the first block whose header matches `header` (a regex that
+ * stops just before the opening brace). Blocks in these stylesheets never nest.
+ */
+function blockFor(source, header) {
+  const match = header.exec(source);
+  if (!match) return null;
+  const open = source.indexOf('{', match.index + match[0].length - 1);
+  const close = open === -1 ? -1 : source.indexOf('}', open);
+  return open === -1 || close === -1 ? null : source.slice(open + 1, close);
+}
+
+/** The `--custom-property` declarations of a block, as a Map. */
+function customProps(block) {
+  const props = new Map();
+  for (const match of (block || '').matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    props.set(match[1].toLowerCase(), match[2].trim());
+  }
+  return props;
+}
+
+function escapeRe(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+test('the shell files include the design tokens', () => {
+  for (const file of ['index.html', 'css/styles.css', 'design/tokens.css', 'design/DESIGN.md',
+    'js/player-core.js', 'js/app.js']) {
     assert.ok(fs.existsSync(path.join(ROOT, file)), `${file} should exist`);
   }
 });
@@ -130,10 +163,154 @@ test('every local asset referenced by index.html exists', () => {
   }
 });
 
-test('stylesheet defines flat light + dark themes with custom properties', () => {
-  assert.match(css, /:root\s*\{[\s\S]*?--accent:/, ':root should declare custom properties');
-  assert.match(css, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*?--bg:/,
-    'a prefers-color-scheme: dark block should override the palette');
+test('design/tokens.css defines the Record Shop Sleeve palette for both themes', () => {
+  const light = customProps(blockFor(tokens, /:root\s*/));
+  const dark = customProps(
+    blockFor(tokens, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*/)
+  );
+  assert.ok(light.size > 0, 'design/tokens.css should declare the light palette on :root');
+  assert.ok(dark.size > 0, 'design/tokens.css should override the palette for prefers-color-scheme: dark');
+
+  // The eight palette colours, straight from design/DESIGN.md.
+  const palette = {
+    '--color-background': ['#f4ede0', '#1c1713'],
+    '--color-surface': ['#fbf7ee', '#262019'],
+    '--color-text': ['#231b15', '#f1e7d6'],
+    '--color-muted': ['#6b5e52', '#a89a89'],
+    '--color-accent': ['#c23b22', '#e8694f'],
+    '--color-accent-text': ['#ffffff', '#1c1713'],
+    '--color-groove-line': ['#d9cdb9', '#3a3128'],
+    '--color-vinyl-black': ['#0e0b09', '#0e0b09']
+  };
+  for (const [name, [lightValue, darkValue]] of Object.entries(palette)) {
+    assert.equal(light.get(name), lightValue, `${name} in the light theme`);
+    assert.equal(dark.get(name), darkValue, `${name} in the dark theme`);
+  }
+
+  // Type and corner tokens live here too: no other file names a font or radius.
+  assert.equal(light.get('--font-display'), 'Fraunces, Georgia, serif');
+  assert.equal(light.get('--font-body'), '"Instrument Sans", system-ui, sans-serif');
+  assert.equal(light.get('--radius'), '4px');
+});
+
+test('css/styles.css aliases the design tokens onto the custom properties the app and tests use', () => {
+  const root = blockFor(css, /:root\s*/);
+  const props = customProps(root);
+  assert.ok(props.size > 0, 'css/styles.css should declare custom properties on :root');
+
+  // Every colour the component rules reference resolves to a design token.
+  const aliases = {
+    '--bg': '--color-background',
+    '--surface': '--color-surface',
+    '--border': '--color-groove-line',
+    '--text': '--color-text',
+    '--text-muted': '--color-muted',
+    '--accent': '--color-accent',
+    '--accent-soft': '--color-accent-soft',
+    '--accent-text': '--color-accent-text',
+    '--danger': '--color-danger',
+    '--danger-soft': '--color-danger-soft',
+    '--focus': '--color-focus'
+  };
+  for (const [name, token] of Object.entries(aliases)) {
+    assert.equal(props.get(name), `var(${token})`, `${name} should come from ${token}`);
+  }
+
+  // The visualizer resolves its bar colour from --accent at runtime, so that
+  // name must stay a real custom property in the cascade (js/app.js ~3448).
+  assert.match(stripComments(css), /var\(--accent\)/, 'component rules still use --accent');
+
+  // Layout values the design system does not define stay in the app sheet, and
+  // body padding-bottom + .queue-panel bottom both derive from --player-height.
+  assert.equal(props.get('--gap'), '12px');
+  assert.equal(props.get('--player-height'), '132px', 'desktop player height');
+  assert.match(props.get('--transition') || '', /\d+m?s/, '--transition stays a real duration');
+  assert.match(root, /--font-mono:/, 'tabular durations keep the mono stack');
+  assert.equal(props.get('--font-sans'), 'var(--font-body)', 'body type is Instrument Sans');
+
+  const mobile = customProps(blockFor(css, /@media\s*\(max-width:\s*820px\)\s*/));
+  assert.equal(mobile.get('--player-height'), '210px', 'the small-screen player height is kept');
+
+  // One 4px corner token for the whole app: nothing rounds beyond it.
+  assert.match(props.get('--radius-sm') || '', /var\(--radius\)/, '--radius-sm derives from --radius');
+  assert.match(props.get('--radius-pill') || '', /var\(--radius\)/, 'no pill corners in this look');
+});
+
+test('css/styles.css writes no colour of its own', () => {
+  const declarations = stripComments(css);
+  assert.doesNotMatch(declarations, /#[0-9a-f]{3,8}\b/i, 'no hex colour literals in css/styles.css');
+  assert.doesNotMatch(declarations, /\b(?:rgba?|hsla?)\s*\(/i,
+    'no rgb()/hsl() colour literals in css/styles.css');
+});
+
+test('the design fonts are self-hosted: local .woff2 files, no remote font loading', () => {
+  const faces = Array.from(tokens.matchAll(/@font-face\s*\{([^}]*)\}/g), (match) => match[1]);
+  assert.ok(faces.length >= 3, 'Fraunces (roman + italic) and Instrument Sans should be declared');
+
+  const families = new Set();
+  const styles = new Set();
+  for (const face of faces) {
+    assert.match(face, /font-display:\s*swap/, 'every face swaps in while it loads');
+    assert.match(face, /font-weight:\s*\d+/, 'every face declares the weights it covers');
+
+    const urls = Array.from(face.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g), (match) => match[1]);
+    assert.equal(urls.length, 1, 'one source per face');
+    const url = urls[0];
+    assert.match(url, /^\.\.?\/[\w\-./]+\.woff2$/i, `the font url must be a local relative file: ${url}`);
+    assert.match(face, /format\(\s*["']?woff2["']?\s*\)/, `the face declares the woff2 format: ${url}`);
+
+    // Resolve the url the way the browser would: relative to design/tokens.css.
+    const file = path.resolve(path.join(ROOT, 'design'), url);
+    assert.ok(fs.existsSync(file), `missing font binary: ${url}`);
+    const bytes = fs.readFileSync(file);
+    assert.equal(bytes.toString('latin1', 0, 4), 'wOF2', `${url} should be a real woff2 file`);
+
+    families.add((/font-family:\s*["']?([^"';]+)/.exec(face) || [])[1].trim());
+    styles.add(((/font-style:\s*([a-z]+)/.exec(face) || [])[1] || '').trim());
+  }
+
+  assert.ok(families.has('Fraunces'), 'Fraunces is the display face');
+  assert.ok(families.has('Instrument Sans'), 'Instrument Sans is the body face');
+  assert.ok(styles.has('italic'), 'the italic Fraunces face draws the track numbers');
+  assert.ok(styles.has('normal'));
+
+  // Regular and bold Fraunces ship in one variable file, Instrument Sans 400-600.
+  const weights = faces.map((face) => (/\s+font-weight:\s*([^;]+);/.exec(`\n${face}`) || [])[1]);
+  assert.ok(weights.some((value) => /100\s+900/.test(value || '')), 'Fraunces covers regular and bold');
+  assert.ok(weights.some((value) => /400\s+700/.test(value || '')), 'Instrument Sans covers 400-600');
+
+  // The binaries are committed source, not generated output.
+  const gitignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8');
+  assert.ok(!/^\s*\/?fonts\/?\s*$/m.test(gitignore), 'fonts/ must not be gitignored');
+});
+
+test('no stylesheet loads anything remote', () => {
+  for (const file of ['design/tokens.css', 'css/styles.css']) {
+    const source = stripComments(readSource(file));
+    assert.doesNotMatch(source, /@import/i, `${file} must not @import (fonts are local)`);
+    assert.doesNotMatch(source, /https?:\/\//i, `${file} must not reference a remote url`);
+    for (const match of source.matchAll(/url\(\s*["']?([^"')]+)/g)) {
+      assert.ok(!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(match[1]),
+        `${file} must only load local files: ${match[1]}`);
+    }
+  }
+});
+
+test('the app applies Fraunces to display text and Instrument Sans to the UI', () => {
+  assert.match(css, /body\s*\{[^}]*font-family:\s*var\(--font-sans\)/,
+    'body text uses the Instrument Sans stack');
+  assert.match(css, /h1,\s*h2,\s*h3\s*\{[^}]*font-family:\s*var\(--font-display\)/,
+    'headings use the display face');
+  assert.match(html, /class="app-title"/, 'the app title is a heading');
+  assert.match(html, /class="panel-title"/, 'the queue panel title is a heading');
+
+  // Display copy that is not a heading opts in explicitly.
+  for (const selector of ['.now-title', '.empty-state']) {
+    assert.match(css, new RegExp(`${escapeRe(selector)}\\s*\\{[^}]*font-family:\\s*var\\(--font-display\\)`),
+      `${selector} is set in the display face`);
+  }
+  assert.match(css, /\.track-duration\s*\{[^}]*font-family:\s*var\(--font-mono\)/,
+    'durations stay tabular in the mono stack');
 });
 
 test('playlist scrolls while the player bar stays fixed', () => {
@@ -312,11 +489,24 @@ test('the shell carries no ids beyond the required set and its two helpers', () 
   );
 });
 
-test('the shell loads one stylesheet and exactly the two classic scripts, in order', () => {
+test('the shell loads the design tokens before the app stylesheet, then the two classic scripts', () => {
   const stylesheets = Array.from(html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi),
     (match) => match[0]);
-  assert.equal(stylesheets.length, 1, 'exactly one stylesheet');
-  assert.match(stylesheets[0], /href="css\/styles\.css"/);
+  assert.equal(stylesheets.length, 2, 'exactly two stylesheets');
+  assert.match(stylesheets[0], /href="design\/tokens\.css"/,
+    'the design tokens are the first stylesheet');
+  assert.match(stylesheets[1], /href="css\/styles\.css"/, 'the app stylesheet comes second');
+  assert.ok(
+    html.indexOf('href="design/tokens.css"') < html.indexOf('href="css/styles.css"'),
+    'tokens must load before the component styles so the app can override them'
+  );
+
+  // Both are local files in <head>, before any script: no render-blocking fetch
+  // of anything remote, and no FOUC-restyling script.
+  assert.ok(html.indexOf('href="css/styles.css"') < html.indexOf('<body'),
+    'stylesheets load in <head>');
+  assert.ok(html.indexOf('href="design/tokens.css"') < html.indexOf('id="playlist"'),
+    'the stylesheets come before the markup they style');
 
   const srcs = Array.from(html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi), (match) => match[1]);
   assert.deepEqual(srcs, ['js/player-core.js', 'js/app.js'],
