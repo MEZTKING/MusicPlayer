@@ -380,6 +380,22 @@ function createDocument() {
     doc.documentElement.appendChild(element);
   }
 
+  // The storage meter's inner nodes carry no ids, so mirror the two hooks the
+  // app queries for (the fill bar and its label) when the markup has them.
+  const meter = doc.elementsById.get('storage-meter');
+  if (meter && html.includes('data-meter-fill')) {
+    const fill = doc.createElement('div');
+    fill.className = 'meter-fill';
+    fill.setAttribute('data-meter-fill', '');
+    meter.appendChild(fill);
+  }
+  if (html.includes('data-meter-text')) {
+    const text = doc.createElement('span');
+    text.className = 'meter-text';
+    text.setAttribute('data-meter-text', '');
+    doc.documentElement.appendChild(text);
+  }
+
   return doc;
 }
 
@@ -552,12 +568,332 @@ class FakeMediaMetadata {
 }
 
 /**
+ * A tiny but honest IndexedDB stand-in: one database namespace, object stores
+ * with a keyPath, readwrite transactions that report oncomplete/onerror/onabort
+ * and injectable failures (quota errors, a refused open, blocked deletes).
+ * Everything is dispatched through microtasks, like the real thing is a task.
+ */
+function createFakeIndexedDb(options = {}) {
+  const databases = new Map(); // name -> FakeDatabase
+  const connections = new Set();
+  const pendingDeletes = [];
+  const state = {
+    opens: [],
+    deletes: [],
+    transactions: [],
+    failOpen: !!options.failOpen,
+    failWrites: !!options.failWrites,
+    failReads: !!options.failReads,
+    readDelayMs: options.readDelayMs || 0,
+    writeError: options.writeError || { name: 'QuotaExceededError', message: 'quota exceeded' },
+    readError: options.readError || { name: 'UnknownError', message: 'read failed' }
+  };
+
+  class FakeRequest {
+    constructor() {
+      this.result = undefined;
+      this.error = null;
+      this.onsuccess = null;
+      this.onerror = null;
+      this.onblocked = null;
+    }
+
+    _fire(handler, type) {
+      if (typeof handler === 'function') {
+        handler.call(this, { type, target: this });
+      }
+    }
+
+    _succeed(result) {
+      this.result = result;
+      this._fire(this.onsuccess, 'success');
+    }
+
+    _fail(error, type = 'error') {
+      this.error = error;
+      this._fire(this.onerror, type);
+    }
+  }
+
+  class FakeTransaction {
+    constructor(db, mode) {
+      this.db = db;
+      this.mode = mode;
+      this.oncomplete = null;
+      this.onerror = null;
+      this.onabort = null;
+      this.error = null;
+      this.ops = [];
+      this.scheduled = false;
+      this.finished = false;
+      this.delayed = false;
+    }
+
+    objectStore(name) {
+      const data = this.db.data(name);
+      if (!data) {
+        const error = new Error('no such object store: ' + name);
+        error.name = 'NotFoundError';
+        throw error;
+      }
+      return {
+        put: (record) => this._op(() => {
+          if (state.failWrites) {
+            throw state.writeError;
+          }
+          data.set(String(record.id), record);
+          return record.id;
+        }),
+        delete: (key) => this._op(() => {
+          if (state.failWrites) {
+            throw state.writeError;
+          }
+          data.delete(String(key));
+          return undefined;
+        }),
+        clear: () => this._op(() => {
+          if (state.failWrites) {
+            throw state.writeError;
+          }
+          data.clear();
+          return undefined;
+        }),
+        getAll: () => this._op(() => {
+          if (state.failReads) {
+            throw state.readError;
+          }
+          return Array.from(data.values());
+        }),
+        count: () => this._op(() => data.size)
+      };
+    }
+
+    _op(run) {
+      const request = new FakeRequest();
+      this.ops.push({ request, run });
+      this._schedule();
+      return request;
+    }
+
+    _schedule() {
+      if (this.scheduled || this.finished) {
+        return;
+      }
+      this.scheduled = true;
+      queueMicrotask(() => this._flush());
+    }
+
+    _flush() {
+      this.scheduled = false;
+      // A slow read: the boot load is still running while other events happen.
+      if (!this.delayed && this.mode === 'readonly' && state.readDelayMs > 0) {
+        this.delayed = true;
+        setTimeout(() => this._flush(), state.readDelayMs);
+        return;
+      }
+      while (this.ops.length && !this.finished) {
+        const { request, run } = this.ops.shift();
+        try {
+          request.result = run();
+          request._fire(request.onsuccess, 'success');
+        } catch (error) {
+          request.error = error;
+          request._fire(request.onerror, 'error');
+          this._abort(error);
+          return;
+        }
+      }
+      if (!this.finished && !this.ops.length) {
+        this.finished = true;
+        if (typeof this.oncomplete === 'function') {
+          this.oncomplete({ type: 'complete', target: this });
+        }
+      }
+    }
+
+    _abort(error) {
+      if (this.finished) {
+        return;
+      }
+      this.finished = true;
+      this.error = error;
+      this.ops = [];
+      queueMicrotask(() => {
+        if (typeof this.onerror === 'function') {
+          this.onerror({ type: 'error', target: this });
+        }
+        if (typeof this.onabort === 'function') {
+          this.onabort({ type: 'abort', target: this });
+        }
+      });
+    }
+  }
+
+  class FakeDatabase {
+    constructor(name, version) {
+      this.name = String(name);
+      this.version = version;
+      this.closed = false;
+      this.stores = new Map();
+      const self = this;
+      this.objectStoreNames = {
+        contains(storeName) {
+          return self.stores.has(String(storeName));
+        },
+        get length() {
+          return self.stores.size;
+        }
+      };
+    }
+
+    createObjectStore(name) {
+      this.stores.set(String(name), new Map());
+      return { name: String(name) };
+    }
+
+    data(name) {
+      return this.stores.get(String(name)) || null;
+    }
+
+    transaction(name, mode) {
+      if (this.closed) {
+        const error = new Error('connection is closed');
+        error.name = 'InvalidStateError';
+        throw error;
+      }
+      if (!this.stores.has(String(name))) {
+        const error = new Error('no such object store: ' + name);
+        error.name = 'NotFoundError';
+        throw error;
+      }
+      const tx = new FakeTransaction(this, mode || 'readonly');
+      state.transactions.push({ mode: tx.mode, store: String(name) });
+      return tx;
+    }
+
+    close() {
+      this.closed = true;
+      connections.delete(this);
+      flushDeletes();
+    }
+  }
+
+  function flushDeletes() {
+    for (let index = pendingDeletes.length - 1; index >= 0; index -= 1) {
+      const entry = pendingDeletes[index];
+      if (connections.size === 0) {
+        pendingDeletes.splice(index, 1);
+        databases.delete(entry.name);
+        entry.request._succeed(undefined);
+      }
+    }
+  }
+
+  const indexedDB = {
+    open(name, version) {
+      const request = new FakeRequest();
+      state.opens.push({ name: String(name), version: version === undefined ? 1 : version });
+      queueMicrotask(() => {
+        if (state.failOpen) {
+          const error = new Error('the user denied storage');
+          error.name = 'SecurityError';
+          request._fail(error);
+          return;
+        }
+        let db = databases.get(String(name));
+        let upgrade = false;
+        if (!db) {
+          db = new FakeDatabase(name, version === undefined ? 1 : version);
+          databases.set(String(name), db);
+          upgrade = true;
+        } else if (version !== undefined && version > db.version) {
+          db.version = version;
+          upgrade = true;
+        }
+        connections.add(db);
+        request.result = db;
+        if (upgrade && typeof request.onupgradeneeded === 'function') {
+          request.onupgradeneeded({ type: 'upgradeneeded', target: request, oldVersion: 0 });
+        }
+        request._fire(request.onsuccess, 'success');
+      });
+      return request;
+    },
+
+    deleteDatabase(name) {
+      const request = new FakeRequest();
+      state.deletes.push(String(name));
+      const attempt = () => {
+        if (connections.size > 0) {
+          pendingDeletes.push({ name: String(name), request });
+          request._fire(request.onblocked, 'blocked');
+          return;
+        }
+        databases.delete(String(name));
+        request._succeed(undefined);
+      };
+      queueMicrotask(attempt);
+      return request;
+    }
+  };
+
+  return {
+    indexedDB,
+    state,
+    /** Create the database up front and fill one store (a previous session). */
+    seed(records, storeName = core.DB_STORE, dbName = core.DB_NAME) {
+      let db = databases.get(String(dbName));
+      if (!db) {
+        db = new FakeDatabase(dbName, core.DB_VERSION);
+        databases.set(String(dbName), db);
+      }
+      if (!db.stores.has(String(storeName))) {
+        db.createObjectStore(storeName);
+      }
+      const data = db.data(storeName);
+      for (const record of records) {
+        data.set(String(record && record.id), record);
+      }
+      return db;
+    },
+    /** Everything currently stored (an empty list once the database is gone). */
+    dump(storeName = core.DB_STORE, dbName = core.DB_NAME) {
+      const db = databases.get(String(dbName));
+      if (!db) {
+        return [];
+      }
+      const data = db.data(storeName);
+      return data ? Array.from(data.values()) : [];
+    },
+    storeNames(dbName = core.DB_NAME) {
+      const db = databases.get(String(dbName));
+      return db ? Array.from(db.stores.keys()) : [];
+    },
+    openConnectionCount() {
+      return connections.size;
+    },
+    pendingDeletes() {
+      return pendingDeletes.length;
+    }
+  };
+}
+
+/** A blob-like object: enough for normalizeStoredTrack and the object URLs. */
+function fakeBlob(size = 2048, type = 'audio/mpeg') {
+  return { size, type };
+}
+
+/**
  * createSandbox(options?) — a browser-ish vm context running js/app.js.
  *   options.settings   stored settings object (or raw string) for localStorage
  *   options.storage    'ok' (default) | 'none' (no localStorage global) |
  *                      'throws' (every access throws, like Safari private mode)
  *   options.mediaSession  true to expose navigator.mediaSession + MediaMetadata
  *   options.rejectActions array of media session actions that throw on install
+ *   options.indexedDb  the object installed as window.indexedDB (see
+ *                      createFakeIndexedDb)
+ *   options.estimate   navigator.storage.estimate(): {usage, quota} | a
+ *                      function returning one | 'reject' | 'throw' | absent
  */
 function createSandbox(options = {}) {
   const doc = createDocument();
@@ -611,6 +947,26 @@ function createSandbox(options = {}) {
     box.MediaMetadata = FakeMediaMetadata;
   }
 
+  let estimateCalls = 0;
+  if (options.indexedDb) {
+    box.indexedDB = options.indexedDb;
+  }
+  if (options.estimate !== undefined) {
+    box.navigator.storage = {
+      estimate() {
+        estimateCalls += 1;
+        if (options.estimate === 'throw') {
+          throw new Error('estimate unavailable');
+        }
+        if (options.estimate === 'reject') {
+          return Promise.reject(new Error('estimate failed'));
+        }
+        const value = typeof options.estimate === 'function' ? options.estimate() : options.estimate;
+        return Promise.resolve(value);
+      }
+    };
+  }
+
   box.URL = {
     createObjectURL(value) {
       const url = 'blob:test/' + (objectUrls.length + 1);
@@ -658,7 +1014,8 @@ function createSandbox(options = {}) {
     mediaSession,
     app: box.window.MusicPlayerApp,
     byId: (id) => doc.getElementById(id),
-    pendingTimers: () => Array.from(timers.values()).filter((timer) => !timer.cleared)
+    pendingTimers: () => Array.from(timers.values()).filter((timer) => !timer.cleared),
+    estimateCalls: () => estimateCalls
   };
 }
 
@@ -748,6 +1105,33 @@ function pressKey(harness, key, extra = {}) {
   const event = Object.assign({ type: 'keydown', key }, extra);
   harness.doc.dispatchEvent(event);
   return event;
+}
+
+/** The two data-attribute hooks inside the storage meter. */
+function meterFill(harness) {
+  return harness.doc.querySelector('[data-meter-fill]');
+}
+
+function meterText(harness) {
+  return harness.doc.querySelector('[data-meter-text]');
+}
+
+/** A stored record with the documented shape (see the IndexedDB section). */
+let storedTrackSeq = 0;
+function storedTrack(overrides = {}) {
+  storedTrackSeq += 1;
+  const id = overrides.id || 'stored-' + storedTrackSeq;
+  return Object.assign({
+    id,
+    name: id + '.mp3',
+    title: 'Stored ' + id,
+    artist: 'Artist',
+    duration: 120,
+    type: 'audio/mpeg',
+    blob: fakeBlob(4096, 'audio/mpeg'),
+    coverBlob: null,
+    order: 0
+  }, overrides);
 }
 
 /* =========================================================================
@@ -2697,4 +3081,664 @@ test('js/app.js persists settings, wires Media Session and keyboard shortcuts', 
   assert.match(appSource, /addEventListener\('keydown', onShortcutKeydown\)/);
   assert.match(appSource, /function isShortcutBlocked\(/, 'focused form controls are not hijacked');
   assert.ok(!/type\s*=\s*['"]?module/i.test(appSource));
+});
+
+/* =========================================================================
+ * Library persistence (IndexedDB)
+ * ====================================================================== */
+
+test('library: boot opens music-player-library v1 and creates the tracks store', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.deepEqual(idb.state.opens, [{ name: core.DB_NAME, version: core.DB_VERSION }]);
+  assert.deepEqual(idb.storeNames(), [core.DB_STORE]);
+  assert.equal(harness.app.isLibraryStorageAvailable(), true);
+  assert.equal(harness.app.isLibraryLoaded(), true);
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.deepEqual(harness.audios, [], 'restoring never creates an audio element');
+  assert.equal(harness.byId('status').textContent, '', 'an empty library says nothing');
+});
+
+test('library: a reload restores the saved tracks in their saved order', async () => {
+  const idb = createFakeIndexedDb();
+  // Seeded out of order on purpose: the saved `order` decides the playlist.
+  idb.seed([
+    storedTrack({ id: 'c', title: 'Gamma', artist: 'Third', order: 2, duration: 61 }),
+    storedTrack({ id: 'a', title: 'Beta', artist: 'Second', order: 1, duration: 122 }),
+    storedTrack({ id: 'b', title: 'Alpha', artist: 'First', order: 0, duration: 183 })
+  ]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.deepEqual(rowTitles(harness), ['Alpha', 'Beta', 'Gamma']);
+  assert.deepEqual(rowArtists(harness), ['First', 'Second', 'Third']);
+  assert.deepEqual(rowDurations(harness), ['3:03', '2:02', '1:01']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.id), ['b', 'a', 'c']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2]);
+  assert.equal(harness.byId('empty-state').hidden, true);
+  assert.match(harness.byId('status').textContent, /Restored 3 tracks/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+
+  // Fresh object URLs, one per stored blob (no URLs survive a reload).
+  const tracks = harness.app.state.tracks;
+  assert.equal(new Set(harness.objectUrls.map((entry) => entry.url)).size, 3);
+  for (const track of tracks) {
+    assert.match(track.url, /^blob:test\//);
+    assert.equal(track.file, null, 'a restored track has no File, only its blob');
+    assert.equal(track.blob.type, 'audio/mpeg');
+  }
+  assert.equal(harness.audios.length, 0, 'known durations are not re-probed');
+  assert.equal(harness.app.state.currentIndex, -1, 'restoring never selects a track');
+});
+
+test('library: restored tracks are playable and keep their cover art', async () => {
+  const idb = createFakeIndexedDb();
+  const cover = fakeBlob(900, 'image/png');
+  idb.seed([storedTrack({ id: 'only', title: 'Song', artist: 'Artist', coverBlob: cover })]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  const track = harness.app.state.tracks[0];
+  assert.match(track.coverUrl, /^blob:test\//, 'the stored cover gets a fresh URL');
+  const coverEntry = harness.objectUrls.find((entry) => entry.value === cover);
+  assert.ok(coverEntry, 'the cover blob was turned into an object URL');
+  assert.equal(track.coverUrl, coverEntry.url);
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.ok(audio, 'the primary element is created on demand');
+  assert.equal(audio.src, track.url);
+  assert.equal(audio.playCalls, 1);
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(harness.byId('now-title').textContent, 'Song');
+  assert.equal(harness.byId('cover-art').getAttribute('src'), track.coverUrl);
+});
+
+test('library: unusable stored records are skipped, the rest still load', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'good', title: 'Good', order: 1 }),
+    null,
+    'not a record',
+    { id: 'no-blob', title: 'No blob', blob: null, order: 0 },
+    { name: 'no id.mp3', blob: fakeBlob(), order: 2 }
+  ]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.deepEqual(rowTitles(harness), ['Good']);
+  assert.equal(harness.app.state.tracks.length, 1);
+  assert.equal(harness.consoleErrors.length, 0);
+});
+
+test('library: an import writes the documented record shape', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  const file = makeFile('01 - Daft Punk - One More Time.mp3', 'audio/mpeg');
+  selectFiles(harness, [file]);
+  await tick();
+
+  const stored = idb.dump();
+  assert.equal(stored.length, 1);
+  const [record] = stored;
+  assert.deepEqual(
+    Object.keys(record).sort(),
+    ['artist', 'blob', 'coverBlob', 'duration', 'id', 'name', 'order', 'title', 'type']
+  );
+  assert.equal(record.id, harness.app.state.tracks[0].id);
+  assert.equal(record.name, '01 - Daft Punk - One More Time.mp3');
+  assert.equal(record.title, 'One More Time');
+  assert.equal(record.artist, 'Daft Punk');
+  assert.equal(record.type, 'audio/mpeg');
+  assert.equal(record.duration, 0, 'the probe had not reported back yet');
+  assert.equal(record.coverBlob, null);
+  assert.equal(record.order, 0);
+  assert.equal(record.blob, file, 'the File itself is the stored blob');
+});
+
+test('library: a save clears and rewrites the store (no duplicates, new order kept)', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+  selectFiles(harness, [makeFile('b.mp3', 'audio/mpeg'), makeFile('c.mp3', 'audio/mpeg')]);
+  await tick();
+
+  const stored = idb.dump();
+  assert.deepEqual(Array.from(stored, (record) => record.name), ['a.mp3', 'b.mp3', 'c.mp3']);
+  assert.deepEqual(Array.from(stored, (record) => record.order), [0, 1, 2]);
+  assert.deepEqual(
+    Array.from(stored, (record) => record.id),
+    Array.from(harness.app.state.tracks, (track) => track.id)
+  );
+  assert.equal(idb.state.transactions.filter((tx) => tx.mode === 'readwrite').length >= 2, true);
+});
+
+test('library: a saved library round-trips through a reload', async () => {
+  const idb = createFakeIndexedDb();
+  const first = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(first, [makeFile('01 - Artist - Song.mp3', 'audio/mpeg')]);
+  await tick();
+  // Pretend the probe finished before the write happened.
+  first.app.saveLibrary();
+  await tick();
+
+  const before = Array.from(first.app.state.tracks, (track) => [track.id, track.title, track.order]);
+  const second = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.deepEqual(
+    Array.from(second.app.state.tracks, (track) => [track.id, track.title, track.order]),
+    before
+  );
+  assert.deepEqual(rowTitles(second), ['Song']);
+});
+
+test('library: a failed write is reported and never breaks playback', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  idb.state.failWrites = true;
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+
+  assert.match(harness.byId('status').textContent, /storage is full/i);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+  assert.equal(harness.app.state.tracks.length, 1, 'the in-memory library survives');
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.equal(audio.playCalls, 1, 'playback still starts');
+  assert.equal(harness.app.state.isPlaying, true);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('library: a generic write failure is reported too', async () => {
+  const idb = createFakeIndexedDb({
+    writeError: { name: 'AbortError', message: 'transaction aborted' }
+  });
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  idb.state.failWrites = true;
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+
+  assert.match(harness.byId('status').textContent, /could not be saved/i);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+  assert.equal(harness.app.state.tracks.length, 1);
+});
+
+test('library: a database that refuses to open degrades to an in-memory session', async () => {
+  const idb = createFakeIndexedDb({ failOpen: true });
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.equal(harness.app.isLibraryLoaded(), true);
+  assert.match(harness.byId('status').textContent, /could not be opened/i);
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.equal(rows(harness).length, 1);
+  clickRow(harness, 0);
+  assert.equal(primaryAudio(harness).playCalls, 1);
+});
+
+test('library: a broken read leaves the app usable', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([storedTrack({ id: 'a' })]);
+  idb.state.failReads = true;
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.equal(harness.app.isLibraryLoaded(), true);
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.match(harness.byId('status').textContent, /could not be loaded/i);
+
+  selectFiles(harness, [makeFile('fresh.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.equal(rows(harness).length, 1);
+});
+
+test('library: a track imported while the load runs is merged and persisted', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([storedTrack({ id: 'saved', title: 'Saved', order: 0 })]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  // Imported in the same tick as the boot, before IndexedDB answered.
+  selectFiles(harness, [makeFile('new.mp3', 'audio/mpeg')]);
+  await tick();
+
+  assert.deepEqual(rowTitles(harness), ['Saved', 'new']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1]);
+  const stored = idb.dump();
+  assert.equal(stored.length, 2, 'the merged library is written back');
+  assert.deepEqual(Array.from(stored, (record) => record.order).sort(), [0, 1]);
+});
+
+test('library: restored durations that were never known are probed again', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([storedTrack({ id: 'unknown', duration: 0, order: 0 })]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  assert.deepEqual(rowDurations(harness), ['--:--']);
+  const probe = harness.audios[0];
+  assert.ok(probe, 'a metadata-only probe was started');
+  assert.equal(probe.preload, 'metadata');
+  probe.duration = 95;
+  probe.emit('loadedmetadata');
+  assert.deepEqual(rowDurations(harness), ['1:35']);
+  await tick();
+
+  const [record] = idb.dump();
+  assert.equal(record.duration, 95, 'the learned duration is written back');
+});
+
+test('library: probed durations are persisted once the probe batch drains', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg'), makeFile('b.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.duration), [0, 0]);
+
+  // Two probes run concurrently; only the last one to finish triggers the write.
+  const [first, second] = harness.audios;
+  first.duration = 12;
+  first.emit('loadedmetadata');
+  await tick();
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.duration), [0, 0], 'no write mid-batch');
+
+  second.duration = 34;
+  second.emit('loadedmetadata');
+  await tick();
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.duration), [12, 34]);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+});
+
+test('library: an import that races the boot read keeps the saved tracks', async () => {
+  const idb = createFakeIndexedDb({ readDelayMs: 15 });
+  idb.seed([storedTrack({ id: 'saved', title: 'Saved', order: 0 })]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+
+  // The import (and its save) happens while getAll() is still in flight.
+  selectFiles(harness, [makeFile('new.mp3', 'audio/mpeg')]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  assert.deepEqual(rowTitles(harness), ['Saved', 'new']);
+  assert.deepEqual(
+    Array.from(idb.dump(), (record) => record.name).sort(),
+    ['new.mp3', 'saved.mp3'],
+    'the saved record was not cleared by the racing write'
+  );
+  assert.equal(harness.consoleErrors.length, 0);
+});
+
+test('library: without IndexedDB the app keeps working in memory', async () => {
+  const harness = createSandbox();
+  await tick();
+
+  assert.equal(harness.app.isLibraryStorageAvailable(), false);
+  assert.equal(harness.app.isLibraryLoaded(), true);
+  assert.equal(harness.byId('status').textContent, '', 'no scary message without a library');
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.equal(rows(harness).length, 1);
+  assert.equal(harness.byId('status').textContent, 'Added 1 track');
+  clickRow(harness, 0);
+  assert.equal(primaryAudio(harness).playCalls, 1);
+});
+
+/* =========================================================================
+ * Storage meter
+ * ====================================================================== */
+
+test('storage: navigator.storage.estimate() drives the meter', async () => {
+  const harness = createSandbox({
+    estimate: { usage: 512 * 1024 * 1024, quota: 2 * 1024 * 1024 * 1024 }
+  });
+  await tick();
+
+  assert.equal(harness.estimateCalls() >= 1, true, 'the estimate was requested');
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '25');
+  assert.equal(meterFill(harness).style.width, '25%');
+  assert.equal(meterText(harness).textContent, 'Used 512 MB of 2 GB');
+});
+
+test('storage: the meter is refreshed when the library changes', async () => {
+  let usage = 0;
+  const harness = createSandbox({ estimate: () => ({ usage, quota: 1000 }) });
+  await tick();
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '0');
+
+  usage = 400;
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '40');
+  assert.equal(meterText(harness).textContent, 'Used 400 B of 1000 B');
+});
+
+test('storage: an estimate without a quota still shows the usage', async () => {
+  const harness = createSandbox({ estimate: { usage: 2048 } });
+  await tick();
+
+  assert.equal(meterText(harness).textContent, '2 KB used');
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '0');
+});
+
+test('storage: without an estimate the stored blob sizes are summed', async () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+  await tick();
+
+  // makeFile() sizes are 1024 bytes each.
+  assert.equal(harness.app.sumTrackBytes(), 2048);
+  assert.equal(meterText(harness).textContent, '2 KB stored (estimate unavailable)');
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '0');
+});
+
+test('storage: a rejected, throwing or empty estimate falls back to the blobs', async () => {
+  for (const estimate of ['reject', 'throw', {}]) {
+    const harness = createSandbox({ estimate });
+    selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+    await tick();
+    assert.equal(
+      meterText(harness).textContent,
+      '1 KB stored (estimate unavailable)',
+      'estimate: ' + JSON.stringify(estimate)
+    );
+  }
+});
+
+test('storage: formatBytes is human readable (and exported for the UI)', () => {
+  const harness = createSandbox();
+  const { formatBytes } = harness.app;
+
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(-10), '0 B');
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(1024), '1 KB');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(1024 * 1024), '1 MB');
+  assert.equal(formatBytes(1024 * 1024 * 1024), '1 GB');
+  assert.equal(formatBytes(1024 * 1024 * 1024 * 1024 * 3), '3 TB');
+  assert.equal(formatBytes('nonsense'), '0 B');
+});
+
+/* =========================================================================
+ * Clear site data and #clear
+ * ====================================================================== */
+
+test('clear site data: empties the library, revokes every URL and deletes the data', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', title: 'Alpha', order: 0, coverBlob: fakeBlob(300, 'image/png') }),
+    storedTrack({ id: 'b', title: 'Beta', order: 1 })
+  ]);
+  const harness = createSandbox({
+    indexedDb: idb.indexedDB,
+    settings: { volume: 0.4, muted: true, shuffle: true, repeatMode: 'one' }
+  });
+  await tick();
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const urls = [];
+  for (const track of harness.app.state.tracks) {
+    urls.push(track.url, track.coverUrl);
+  }
+  const liveUrls = urls.filter(Boolean);
+  assert.equal(liveUrls.length, 3, 'two audio URLs and one cover URL');
+  assert.equal(harness.app.state.shuffle, true);
+  assert.equal(harness.app.state.repeatMode, 'one');
+  assert.equal(harness.app.state.volume, 0.4);
+
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  assert.deepEqual(harness.revoked.slice().sort(), liveUrls.slice().sort(), 'every URL is revoked once');
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.equal(harness.byId('now-title').textContent, 'Nothing playing');
+  assert.equal(harness.byId('now-artist').textContent, '\u2014');
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false);
+  assert.equal(harness.byId('current-time').textContent, '0:00');
+  assert.equal(harness.byId('duration').textContent, '0:00');
+  assert.equal(harness.byId('seek').value, '0');
+
+  assert.equal(harness.storage.data.has(core.SETTINGS_KEY), false, 'the settings key is removed');
+  assert.equal(harness.app.state.volume, 1);
+  assert.equal(harness.app.state.muted, false);
+  assert.equal(harness.app.state.shuffle, false);
+  assert.equal(harness.app.state.repeatMode, 'off');
+  assert.equal(harness.byId('volume').value, '1');
+  assert.equal(harness.byId('shuffle').getAttribute('aria-pressed'), 'false');
+
+  assert.deepEqual(idb.state.deletes, [core.DB_NAME]);
+  assert.equal(idb.dump().length, 0, 'the database is gone');
+  assert.equal(idb.openConnectionCount(), 0, 'the connection was closed first');
+  assert.equal(idb.pendingDeletes(), 0, 'the delete was not blocked');
+
+  assert.equal(audio.paused, true, 'playback stopped');
+  assert.equal(audio.srcRemoved, true, 'the element released its media');
+  assert.match(harness.byId('status').textContent, /Cleared 2 tracks/);
+  assert.equal(harness.consoleErrors.length, 0);
+});
+
+test('clear site data: the storage meter drops to zero afterwards', async () => {
+  let usage = 500;
+  const idb = createFakeIndexedDb();
+  idb.seed([storedTrack({ id: 'a' })]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB, estimate: () => ({ usage, quota: 1000 }) });
+  await tick();
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '50');
+
+  usage = 0;
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '0');
+  assert.equal(meterText(harness).textContent, 'Used 0 B of 1000 B');
+});
+
+test('clear site data: an empty library still reports and does not throw', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  assert.equal(harness.byId('status').textContent, 'Site data cleared.');
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.deepEqual(idb.state.deletes, [core.DB_NAME]);
+});
+
+test('clear site data: works without IndexedDB and without localStorage', async () => {
+  const harness = createSandbox({ storage: 'none' });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  const url = harness.app.state.tracks[0].url;
+
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  assert.deepEqual(harness.revoked, [url]);
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.equal(rows(harness).length, 0);
+  assert.match(harness.byId('status').textContent, /Cleared 1 track/);
+  assert.equal(harness.consoleErrors.length, 0);
+});
+
+test('clear site data: clearing before the saved library finished loading stays empty', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', title: 'Alpha', order: 0 }),
+    storedTrack({ id: 'b', title: 'Beta', order: 1 })
+  ]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  // The user clears site data in the same tick as the boot: the IndexedDB open
+  // and read are still in flight and must not resurrect the library.
+  clickById(harness, 'clear-site-data');
+  await tick();
+  await tick();
+
+  assert.equal(harness.app.state.tracks.length, 0, 'nothing came back after the clear');
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.equal(harness.app.isLibraryLoaded(), true);
+  assert.deepEqual(idb.state.deletes, [core.DB_NAME]);
+  assert.equal(idb.dump().length, 0, 'the database stayed deleted');
+  assert.equal(idb.openConnectionCount(), 0, 'the late connection was closed, not leaked');
+  assert.equal(idb.pendingDeletes(), 0, 'the delete was not left blocked');
+  assert.equal(harness.consoleErrors.length, 0);
+
+  // The session keeps working: a fresh import is saved to a new database.
+  selectFiles(harness, [makeFile('fresh.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.name), ['fresh.mp3']);
+});
+
+test('clear site data: a stale queued write cannot resurrect the library', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  // The write is queued but not flushed yet when the user clears the site.
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  assert.equal(idb.dump().length, 0);
+  assert.match(harness.byId('status').textContent, /Cleared 1 track/);
+});
+
+test('clear site data: importing afterwards saves into a fresh database', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(harness, [makeFile('old.mp3', 'audio/mpeg')]);
+  await tick();
+  clickById(harness, 'clear-site-data');
+  await tick();
+
+  selectFiles(harness, [makeFile('fresh.mp3', 'audio/mpeg')]);
+  await tick();
+
+  const stored = idb.dump();
+  assert.deepEqual(Array.from(stored, (record) => record.name), ['fresh.mp3']);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.equal(harness.app.state.tracks.length, 1);
+});
+
+test('clear: #clear empties the playlist but keeps settings and the database', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([storedTrack({ id: 'a', title: 'Alpha', order: 0 })]);
+  const harness = createSandbox({
+    indexedDb: idb.indexedDB,
+    settings: { volume: 0.3, muted: false, shuffle: false, repeatMode: 'all' }
+  });
+  await tick();
+
+  const url = harness.app.state.tracks[0].url;
+  clickById(harness, 'clear');
+  await tick();
+
+  assert.deepEqual(harness.revoked, [url]);
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.match(harness.byId('status').textContent, /Removed 1 track/);
+  assert.equal(harness.storage.data.has(core.SETTINGS_KEY), true, 'the settings survive #clear');
+  assert.equal(harness.app.state.volume, 0.3);
+  assert.equal(harness.app.state.repeatMode, 'all');
+  assert.deepEqual(idb.state.deletes, [], 'the database is reused, not deleted');
+  assert.equal(idb.dump().length, 0, 'the emptied library is persisted');
+});
+
+test('clear: #clear on an empty playlist is a quiet no-op', async () => {
+  const harness = createSandbox();
+  clickById(harness, 'clear');
+
+  assert.equal(harness.byId('status').textContent, 'The playlist is already empty.');
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+});
+
+test('clear: clearing while playing stops the transport without an error', async () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg'), makeFile('b.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.equal(audio.paused, false);
+
+  clickById(harness, 'clear');
+
+  assert.equal(audio.paused, true);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').getAttribute('aria-pressed'), 'false');
+  // An error event on the released element must not be blamed on the user.
+  audio.emit('error');
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+});
+
+test('clear: the queue, history and shuffle order are dropped too', async () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  harness.app.setShuffle(true, { silent: true });
+  harness.app.enqueueUpNext(tracks[1].id, 'end');
+  clickRow(harness, 0);
+  harness.app.advanceToNext('manual');
+  assert.equal(harness.app.state.upNext.length, 0);
+  assert.equal(harness.app.state.history.length, 1);
+
+  clickById(harness, 'clear');
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), []);
+  assert.deepEqual(Array.from(harness.app.state.history), []);
+  assert.deepEqual(Array.from(harness.app.state.shuffledOrder), []);
+  assert.equal(harness.app.state.shuffle, true, '#clear does not change the shuffle flag');
+});
+
+/* =========================================================================
+ * Static contract for the IndexedDB/storage wiring
+ * ====================================================================== */
+
+test('js/app.js persists the library in IndexedDB, never in localStorage', () => {
+  assert.match(appSource, /core\.DB_NAME/, 'the documented database name is used');
+  assert.match(appSource, /core\.DB_VERSION/, 'the documented version is used');
+  assert.match(appSource, /core\.DB_STORE/, 'the documented store name is used');
+  assert.match(appSource, /createObjectStore\(core\.DB_STORE, \{ keyPath: 'id' \}\)/);
+  assert.match(appSource, /db\.transaction\(core\.DB_STORE, 'readwrite'\)/);
+  assert.match(appSource, /store\.clear\(\)/, 'a save clears and rewrites the store');
+  assert.match(appSource, /core\.normalizeStoredTrack\(/, 'stored records are normalised');
+  assert.match(appSource, /URL\.revokeObjectURL/, 'object URLs are revoked');
+  assert.match(appSource, /deleteDatabase\(core\.DB_NAME\)/, 'clear-site-data deletes the database');
+  assert.match(appSource, /navigator\.storage/, 'the storage meter uses navigator.storage');
+  assert.match(appSource, /\.estimate\(\)/, 'the meter asks for an estimate');
+  assert.match(appSource, /function scheduleLibrarySave\(/);
+  assert.match(appSource, /function clearSiteData\(/);
+  // Audio must never end up in localStorage: one setItem, for the settings only.
+  assert.equal((appSource.match(/\.setItem\(/g) || []).length, 1, 'only the settings are written to localStorage');
+  assert.match(appSource, /storage\.setItem\(core\.SETTINGS_KEY/);
+  assert.ok(!/localStorage[\s\S]{0,80}(blob|coverBlob|file)/i.test(appSource.replace(/[\s\S]*?var core =/, '')),
+    'audio blobs never reach localStorage');
 });

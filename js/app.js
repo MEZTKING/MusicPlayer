@@ -15,8 +15,10 @@
  *     that the transport drains before it falls back to the playlist order
  *   - settings persistence in localStorage (volume, mute, shuffle, repeat)
  *   - best-effort Media Session integration and document keyboard shortcuts
- * Later tasks add the IndexedDB library, cover art, .m3u, the queue panel UI
- * and the crossfade.
+ *   - the audio library, persisted in IndexedDB (load on boot, rewrite after a
+ *     mutation), the best-effort storage meter and clear-site-data
+ * Later tasks add cover art, .m3u, the queue panel UI, sorting and the
+ * crossfade.
  */
 (function () {
   'use strict';
@@ -73,6 +75,13 @@
   /** ArrowUp/ArrowDown change the volume by this much. */
   var VOLUME_KEY_STEP = 0.05;
 
+  /**
+   * The largest library the owner expects in v1. It is only used as the
+   * reference for the storage meter's percentage when the browser cannot tell
+   * us its own quota (navigator.storage.estimate is unavailable).
+   */
+  var LIBRARY_FALLBACK_QUOTA_BYTES = 1024 * 1024 * 1024; // < 1 GB
+
   /* --- State ------------------------------------------------------------ */
 
   /**
@@ -108,6 +117,8 @@
   var rowByTrackId = {}; // track id -> {row, titleEl, artistEl, durationEl}
   var probeQueue = []; // tracks waiting for a duration probe
   var probesRunning = 0;
+  /** True when a probe learned a duration that is not in the stored copy yet. */
+  var durationsChanged = false;
   var dragDepth = 0;
 
   /**
@@ -126,10 +137,40 @@
   /** One entry per audio element that has transport listeners: {el, handlers}. */
   var audioBindings = [];
 
+  /* --- Library persistence bookkeeping ---------------------------------- */
+
+  /** True once a write has been requested and has not been flushed yet. */
+  var libraryDirty = false;
+  /** The last queued write; every write chains onto it so none interleave. */
+  var saveChain = null;
+  /** True while a coalesced write is waiting to run. */
+  var saveQueued = false;
+  /** The open database (and the promise that produced it), or null. */
+  var dbHandle = null;
+  var dbPromise = null;
+  /** The running deleteDatabase() request; new opens wait for it. */
+  var pendingDelete = null;
+  /** Incremented by clear-site-data so queued writes of the old library die. */
+  var libraryGeneration = 0;
+  var libraryLoadPromise = null;
+  var libraryLoaded = false;
+
   /* --- Tiny helpers ----------------------------------------------------- */
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  /** queryOrNull(selector) — an element, or null when the DOM has no match. */
+  function queryOrNull(selector) {
+    if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') {
+      return null;
+    }
+    try {
+      return document.querySelector(selector);
+    } catch (error) {
+      return null;
+    }
   }
 
   function toArray(list) {
@@ -262,6 +303,9 @@
       // The library changed: keep the shuffle order a valid permutation.
       rebuildShuffledOrder();
       renderPlaylist();
+      // Persist asynchronously — the write must never block the import.
+      scheduleLibrarySave();
+      refreshStorageMeter();
     }
 
     reportImport(stats);
@@ -310,6 +354,13 @@
   function onProbeFinished() {
     probesRunning -= 1;
     drainProbeQueue();
+    // Persist the durations learned so far once the batch is done. It is one
+    // coalesced, asynchronous rewrite — it never delays import or playback and
+    // spares the next visit a fresh round of probing.
+    if (probesRunning === 0 && probeQueue.length === 0 && durationsChanged) {
+      durationsChanged = false;
+      scheduleLibrarySave();
+    }
   }
 
   /**
@@ -389,6 +440,9 @@
   }
 
   function applyDuration(track, seconds) {
+    if (seconds > 0 && numberOr(track.duration, 0) !== seconds) {
+      durationsChanged = true; // the stored copy still says 0
+    }
     track.duration = seconds;
     var record = rowByTrackId[track.id];
     if (record && record.durationEl) {
@@ -1369,6 +1423,866 @@
     restoreSettings();
   }
 
+  /* --- Library persistence (IndexedDB) ---------------------------------- */
+
+  // The audio library lives in IndexedDB (music-player-library v1, store
+  // "tracks", keyed by id) as
+  //   {id, name, title, artist, duration, type, blob, coverBlob, order}
+  // Audio is never written to localStorage. Every access is guarded: no
+  // IndexedDB, a blocked upgrade, a broken transaction and a full quota all
+  // degrade to an in-memory library instead of breaking playback.
+
+  function indexedDbFactory() {
+    try {
+      if (typeof indexedDB === 'undefined' || !indexedDB) {
+        return null;
+      }
+      return indexedDB;
+    } catch (error) {
+      return null; // some privacy modes throw on the property itself
+    }
+  }
+
+  function isLibraryStorageAvailable() {
+    return !!indexedDbFactory();
+  }
+
+  /** The error carried by a DOM event (or the transaction), when there is one. */
+  function storageEventError(event) {
+    if (!event) {
+      return null;
+    }
+    if (event.target && event.target.error) {
+      return event.target.error;
+    }
+    return event.error || null;
+  }
+
+  function storageErrorMessage(error, fallback) {
+    var name = error && error.name ? String(error.name) : '';
+    if (name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED') {
+      return 'This browser\u2019s storage is full \u2014 your library was not saved.';
+    }
+    if (name === 'NotFoundError' || name === 'InvalidStateError' || name === 'VersionError') {
+      return 'The saved library is unavailable \u2014 reload the page to try again.';
+    }
+    return fallback;
+  }
+
+  function reportLibraryFailure(error, fallback) {
+    setStatus(storageErrorMessage(error, fallback), true);
+  }
+
+  /**
+   * openLibraryDb() — open (and on first use create) the library database.
+   * Resolves with the database, or with null when IndexedDB cannot be used at
+   * all; it never rejects and never runs before a pending delete finished.
+   *
+   * A clear-site-data that lands while the open is still running wins: the
+   * fresh connection is closed on arrival (so the delete is not blocked) and
+   * null is resolved, which keeps the cleared session empty.
+   */
+  function openLibraryDb() {
+    if (pendingDelete) {
+      return pendingDelete.then(function () {
+        return openLibraryDb();
+      });
+    }
+    if (dbPromise) {
+      return dbPromise;
+    }
+
+    var generation = libraryGeneration;
+
+    dbPromise = new Promise(function (resolve) {
+      var factory = indexedDbFactory();
+      if (!factory) {
+        resolve(null);
+        return;
+      }
+
+      var request = null;
+      try {
+        request = factory.open(core.DB_NAME, core.DB_VERSION);
+      } catch (error) {
+        resolve(null);
+        return;
+      }
+
+      request.onupgradeneeded = function () {
+        var db = request.result;
+        if (!db) {
+          return;
+        }
+        try {
+          if (!db.objectStoreNames || !db.objectStoreNames.contains(core.DB_STORE)) {
+            db.createObjectStore(core.DB_STORE, { keyPath: 'id' });
+          }
+        } catch (error) {
+          /* the request's error path reports it */
+        }
+      };
+
+      request.onsuccess = function () {
+        var db = request.result || null;
+        // clear-site-data ran while we were opening: hand the connection back
+        // immediately so its deleteDatabase() is not blocked, and do not use it.
+        if (generation !== libraryGeneration || pendingDelete) {
+          if (db && typeof db.close === 'function') {
+            try {
+              db.close();
+            } catch (error) {
+              /* already closed */
+            }
+          }
+          dbPromise = null;
+          dbHandle = null;
+          resolve(null);
+          return;
+        }
+        if (db) {
+          try {
+            // Another tab wants to upgrade: let go of our connection.
+            db.onversionchange = function () {
+              closeLibraryDb();
+            };
+          } catch (error) {
+            /* not supported everywhere */
+          }
+        }
+        dbHandle = db;
+        resolve(db);
+      };
+
+      request.onerror = function (event) {
+        dbPromise = null; // allow a later retry
+        dbHandle = null;
+        resolve(null);
+        reportLibraryFailure(
+          storageEventError(event),
+          'Your saved library could not be opened.'
+        );
+      };
+
+      request.onblocked = function () {
+        setStatus('Waiting for another tab to release the music library\u2026');
+      };
+    });
+
+    return dbPromise;
+  }
+
+  /** Drop the cached connection so the database can be deleted or upgraded. */
+  function closeLibraryDb() {
+    if (dbHandle && typeof dbHandle.close === 'function') {
+      try {
+        dbHandle.close();
+      } catch (error) {
+        /* already closed */
+      }
+    }
+    dbHandle = null;
+    dbPromise = null;
+  }
+
+  /** The stored shape of one track, or null when there is no audio to store. */
+  function libraryRecord(track) {
+    if (!track || !track.id) {
+      return null;
+    }
+    var blob = track.blob || track.file || null;
+    if (!blob || typeof blob.size !== 'number') {
+      return null;
+    }
+    return {
+      id: track.id,
+      name: track.name || '',
+      title: track.title || '',
+      artist: track.artist || '',
+      duration: numberOr(track.duration, 0),
+      type: track.type || blob.type || '',
+      blob: blob,
+      coverBlob: track.coverBlob || null,
+      order: numberOr(track.order, 0)
+    };
+  }
+
+  /** Every storable record for the current library, in playlist order. */
+  function libraryRecords() {
+    var records = [];
+    for (var i = 0; i < state.tracks.length; i += 1) {
+      var record = libraryRecord(state.tracks[i]);
+      if (record) {
+        records.push(record);
+      }
+    }
+    return records;
+  }
+
+  /**
+   * writeLibraryRecords(records, generation) — clear and rewrite the store in
+   * one readwrite transaction. Resolves true when the transaction completed,
+   * false when it failed (the failure is reported in #status) and true when the
+   * write was dropped because clear-site-data ran in the meantime. Never
+   * rejects and never blocks playback.
+   */
+  function writeLibraryRecords(records, generation) {
+    if (generation !== libraryGeneration) {
+      return Promise.resolve(true); // stale: clear-site-data already won
+    }
+
+    return openLibraryDb().then(function (db) {
+      if (!db) {
+        return false; // no IndexedDB: the session keeps an in-memory library
+      }
+      if (generation !== libraryGeneration) {
+        return true; // cleared while the database was being opened
+      }
+
+      return new Promise(function (resolve) {
+        var settled = false;
+
+        function finish(ok, error) {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (!ok) {
+            reportLibraryFailure(error, 'Your library could not be saved to this browser.');
+          }
+          resolve(ok);
+        }
+
+        var tx = null;
+        try {
+          tx = db.transaction(core.DB_STORE, 'readwrite');
+        } catch (error) {
+          finish(false, error);
+          return;
+        }
+
+        tx.oncomplete = function () {
+          finish(true);
+        };
+        tx.onerror = function (event) {
+          finish(false, storageEventError(event) || tx.error);
+        };
+        tx.onabort = function (event) {
+          finish(false, storageEventError(event) || tx.error);
+        };
+
+        try {
+          var store = tx.objectStore(core.DB_STORE);
+          store.clear();
+          for (var i = 0; i < records.length; i += 1) {
+            store.put(records[i]);
+          }
+        } catch (error) {
+          finish(false, error);
+          try {
+            tx.abort();
+          } catch (abortError) {
+            /* the request already failed */
+          }
+        }
+      });
+    }, function () {
+      return false;
+    });
+  }
+
+  /**
+   * libraryReady() — resolves once the saved library has been read (or the
+   * read failed). Writes wait for it so a fast import that lands while the
+   * boot read is still running can never clear records that have not been
+   * restored yet.
+   */
+  function libraryReady() {
+    var pending = libraryLoadPromise;
+    if (!pending || typeof pending.then !== 'function') {
+      return Promise.resolve();
+    }
+    return pending.then(function () {
+      return undefined;
+    }, function () {
+      return undefined;
+    });
+  }
+
+  /**
+   * saveLibrary() — snapshot the library now and rewrite the store. Writes are
+   * serialised, so two saves can never interleave.
+   */
+  function saveLibrary() {
+    libraryDirty = false;
+    var generation = libraryGeneration;
+    var records = libraryRecords();
+    var run = function () {
+      return libraryReady().then(function () {
+        return writeLibraryRecords(records, generation);
+      });
+    };
+    saveChain = (saveChain || Promise.resolve(true)).then(run, run);
+    return saveChain;
+  }
+
+  /**
+   * scheduleLibrarySave() — the entry point every library mutation uses. The
+   * write happens asynchronously (an IndexedDB write must never block import or
+   * playback) and a burst collapses: if a write is already queued it runs once
+   * more with the final state instead of once per change.
+   */
+  function scheduleLibrarySave() {
+    libraryDirty = true;
+    if (saveQueued) {
+      return saveChain || Promise.resolve(true);
+    }
+    saveQueued = true;
+    var run = function () {
+      saveQueued = false;
+      if (!libraryDirty) {
+        return true; // a direct saveLibrary() call already wrote this state
+      }
+      libraryDirty = false;
+      return libraryReady().then(function () {
+        return writeLibraryRecords(libraryRecords(), libraryGeneration);
+      });
+    };
+    saveChain = (saveChain || Promise.resolve(true)).then(run, run);
+    return saveChain;
+  }
+
+  /** Read every record from the store; resolves with [] on any failure. */
+  function readLibraryRecords(db) {
+    return new Promise(function (resolve) {
+      var tx = null;
+      try {
+        tx = db.transaction(core.DB_STORE, 'readonly');
+      } catch (error) {
+        resolve([]); // no store yet: nothing to restore
+        return;
+      }
+
+      var records = [];
+      var settled = false;
+
+      function finish(list, failure) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (failure) {
+          reportLibraryFailure(failure, 'Your saved library could not be loaded.');
+        }
+        resolve(list);
+      }
+
+      tx.oncomplete = function () {
+        finish(records, null);
+      };
+      tx.onerror = function (event) {
+        finish([], storageEventError(event) || tx.error);
+      };
+      tx.onabort = function (event) {
+        finish([], storageEventError(event) || tx.error);
+      };
+
+      try {
+        var request = tx.objectStore(core.DB_STORE).getAll();
+        request.onsuccess = function () {
+          var result = request.result;
+          records = [];
+          if (result && typeof result.length === 'number') {
+            for (var i = 0; i < result.length; i += 1) {
+              records.push(result[i]);
+            }
+          }
+        };
+        request.onerror = function () {
+          records = [];
+        };
+      } catch (error) {
+        finish([], error);
+      }
+    });
+  }
+
+  /** Stable sort of stored records by their saved playlist position. */
+  function sortStoredRecords(records) {
+    var decorated = [];
+    for (var i = 0; i < records.length; i += 1) {
+      decorated.push({
+        record: records[i],
+        index: i,
+        order: numberOr(records[i] && records[i].order, i)
+      });
+    }
+    decorated.sort(function (a, b) {
+      if (a.order !== b.order) {
+        return a.order - b.order;
+      }
+      return a.index - b.index;
+    });
+
+    var sorted = [];
+    for (var j = 0; j < decorated.length; j += 1) {
+      sorted.push(decorated[j].record);
+    }
+    return sorted;
+  }
+
+  /** URL.createObjectURL that returns null instead of throwing. */
+  function createObjectUrl(blob) {
+    if (!blob) {
+      return null;
+    }
+    try {
+      var url = URL.createObjectURL(blob);
+      return url || null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** URL.revokeObjectURL that never throws (and ignores empty values). */
+  function revokeObjectUrl(url) {
+    if (!url) {
+      return;
+    }
+    try {
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      /* the URL is already gone: nothing leaks either way */
+    }
+  }
+
+  /**
+   * playableBlobFor(track) — the bytes handed to the audio element. A stored
+   * record whose blob lost its MIME type gets it back so the browser can sniff
+   * the codec.
+   */
+  function playableBlobFor(track) {
+    var blob = track ? track.blob || track.file : null;
+    if (!blob) {
+      return null;
+    }
+    try {
+      if (!blob.type && track.type && typeof Blob === 'function') {
+        return new Blob([blob], { type: track.type });
+      }
+    } catch (error) {
+      /* keep the original blob */
+    }
+    return blob;
+  }
+
+  /**
+   * createTrackFromStoredRecord(record, index) — normalise one stored record
+   * (PlayerCore.normalizeStoredTrack) and give it fresh object URLs. Returns
+   * null for a record that could never play.
+   */
+  function createTrackFromStoredRecord(record, index) {
+    var track = core.normalizeStoredTrack(record, index);
+    if (!track) {
+      return null;
+    }
+    track.url = createObjectUrl(playableBlobFor(track));
+    if (!track.url) {
+      return null;
+    }
+    if (track.coverBlob) {
+      track.coverUrl = createObjectUrl(track.coverBlob);
+    }
+    return track;
+  }
+
+  /**
+   * restoreLibrary(records, generation) — turn stored records into tracks
+   * (saved order, fresh object URLs), render them and re-arm the duration probe
+   * for tracks whose duration was never known. Nothing starts playing.
+   * `generation` is the library generation the records were read in; if
+   * clear-site-data ran in the meantime they are dropped.
+   */
+  function restoreLibrary(records, generation) {
+    libraryLoaded = true;
+    // clear-site-data ran while the records were being read: they belong to
+    // the discarded library and must not come back.
+    if (generation !== undefined && generation !== libraryGeneration) {
+      refreshStorageMeter();
+      return 0;
+    }
+    var sorted = sortStoredRecords(records || []);
+    var restored = [];
+    var index;
+
+    for (index = 0; index < sorted.length; index += 1) {
+      var track = createTrackFromStoredRecord(sorted[index], index);
+      if (track) {
+        restored.push(track);
+      }
+    }
+
+    if (!restored.length) {
+      refreshStorageMeter();
+      return 0;
+    }
+
+    // Tracks imported while the load was still running keep their place after
+    // the saved ones; the merged order is written back so a reload matches.
+    var importedMeanwhile = state.tracks.length > 0;
+    state.tracks = restored.concat(state.tracks);
+    renumberOrders();
+    rebuildShuffledOrder();
+    renderPlaylist();
+
+    if (importedMeanwhile) {
+      scheduleLibrarySave();
+    } else {
+      setStatus('Restored ' + countLabel(restored.length, 'track') + ' from this browser.');
+    }
+
+    for (index = 0; index < restored.length; index += 1) {
+      if (!(restored[index].duration > 0)) {
+        queueDurationProbe(restored[index]);
+      }
+    }
+
+    refreshStorageMeter();
+    return restored.length;
+  }
+
+  /**
+   * loadLibrary() — open the database, restore the saved tracks and render
+   * them. Runs once (a later call returns the same promise) and resolves with
+   * the number of restored tracks; it never rejects.
+   */
+  function loadLibrary() {
+    if (libraryLoadPromise) {
+      return libraryLoadPromise;
+    }
+
+    var generation = libraryGeneration;
+    // A merged import or a clear can happen while the read is running; the
+    // generation check in restoreLibrary decides whether the records still
+    // belong to this session.
+    var restore = function (records) {
+      return restoreLibrary(records, generation);
+    };
+
+    libraryLoadPromise = openLibraryDb().then(function (db) {
+      if (!db) {
+        libraryLoaded = true; // no IndexedDB: the session starts empty
+        return 0;
+      }
+      return readLibraryRecords(db).then(restore, function () {
+        libraryLoaded = true;
+        return 0;
+      });
+    }, function () {
+      libraryLoaded = true;
+      return 0;
+    });
+
+    return libraryLoadPromise;
+  }
+
+  function isLibraryLoaded() {
+    return libraryLoaded;
+  }
+
+  /* --- Storage meter ---------------------------------------------------- */
+
+  function storageManagerApi() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator || !navigator.storage) {
+        return null;
+      }
+      return navigator.storage;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** formatBytes(1536) -> '1.5 KB' (1024-based, one decimal from KB upwards). */
+  function formatBytes(bytes) {
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var value = numberOr(bytes, 0);
+    if (value <= 0) {
+      return '0 B';
+    }
+    var unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value = value / 1024;
+      unit += 1;
+    }
+    var rounded = unit === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+    if (rounded >= 1024 && unit < units.length - 1) {
+      rounded = Math.round((rounded / 1024) * 10) / 10;
+      unit += 1;
+    }
+    return rounded + ' ' + units[unit];
+  }
+
+  /** The stored size of the in-memory library (audio + cover art). */
+  function sumTrackBytes() {
+    var total = 0;
+    for (var i = 0; i < state.tracks.length; i += 1) {
+      var track = state.tracks[i] || {};
+      var blob = track.blob || track.file;
+      if (blob && typeof blob.size === 'number' && isFinite(blob.size)) {
+        total += blob.size;
+      }
+      if (track.coverBlob && typeof track.coverBlob.size === 'number' && isFinite(track.coverBlob.size)) {
+        total += track.coverBlob.size;
+      }
+    }
+    return total;
+  }
+
+  /** Paint the meter (percentage + text) and expose it to assistive tech. */
+  function renderStorageMeter(percent, text) {
+    var value = clampPercent(percent);
+    if (refs.storageMeter && typeof refs.storageMeter.setAttribute === 'function') {
+      refs.storageMeter.setAttribute('aria-valuenow', String(Math.round(value)));
+    }
+    if (refs.storageFill && refs.storageFill.style) {
+      refs.storageFill.style.width = value + '%';
+    }
+    if (refs.storageText) {
+      refs.storageText.textContent = text;
+    }
+    return { percent: value, text: text };
+  }
+
+  /** Fallback figure: the blob sizes we can see, against the v1 expectation. */
+  function renderStoredBytesEstimate() {
+    var bytes = sumTrackBytes();
+    var percent = (bytes / LIBRARY_FALLBACK_QUOTA_BYTES) * SEEK_PERCENT_MAX;
+    return renderStorageMeter(percent, formatBytes(bytes) + ' stored (estimate unavailable)');
+  }
+
+  /** Render a navigator.storage.estimate() result (or fall back when empty). */
+  function renderStorageEstimate(estimate) {
+    var usage = estimate ? numberOr(estimate.usage, -1) : -1;
+    if (usage < 0) {
+      return renderStoredBytesEstimate();
+    }
+    var quota = numberOr(estimate.quota, 0);
+    if (quota > 0) {
+      return renderStorageMeter(
+        (usage / quota) * SEEK_PERCENT_MAX,
+        'Used ' + formatBytes(usage) + ' of ' + formatBytes(quota)
+      );
+    }
+    return renderStorageMeter(0, formatBytes(usage) + ' used');
+  }
+
+  /**
+   * refreshStorageMeter() — best effort and asynchronous: asks
+   * navigator.storage.estimate() when the browser has it and falls back to the
+   * sizes of the stored blobs. Never throws, never blocks import or playback.
+   */
+  function refreshStorageMeter() {
+    var manager = storageManagerApi();
+    if (manager && typeof manager.estimate === 'function') {
+      var pending = null;
+      try {
+        pending = manager.estimate();
+      } catch (error) {
+        pending = null;
+      }
+      if (pending && typeof pending.then === 'function') {
+        return pending.then(function (estimate) {
+          return renderStorageEstimate(estimate);
+        }, function () {
+          return renderStoredBytesEstimate();
+        });
+      }
+    }
+    return Promise.resolve(renderStoredBytesEstimate());
+  }
+
+  /* --- Clearing the library and the site data --------------------------- */
+
+  /** Drop the object URLs a track owns (audio + cover art). */
+  function releaseTrackUrls(track) {
+    if (!track) {
+      return;
+    }
+    if (track.url) {
+      revokeObjectUrl(track.url);
+      track.url = null;
+    }
+    if (track.coverUrl) {
+      revokeObjectUrl(track.coverUrl);
+      track.coverUrl = null;
+    }
+  }
+
+  /** Pause the primary element and release the media it is holding. */
+  function releaseAudioSource() {
+    state.isPlaying = false;
+    if (!currentAudio) {
+      return;
+    }
+    try {
+      currentAudio.pause();
+    } catch (error) {
+      /* already stopped */
+    }
+    try {
+      currentAudio.removeAttribute('src');
+      if (typeof currentAudio.load === 'function') {
+        currentAudio.load();
+      }
+    } catch (error) {
+      /* nothing to release */
+    }
+  }
+
+  /**
+   * clearLibrary() — empty the in-memory playlist and park the transport:
+   * stops the element, revokes every object URL, drops the queue, history and
+   * shuffle order and re-renders the empty state. Storage is the caller's
+   * business (see onClearClick / clearSiteData). Returns the released count.
+   */
+  function clearLibrary() {
+    var removed = state.tracks.length;
+    releaseAudioSource();
+    for (var i = 0; i < state.tracks.length; i += 1) {
+      releaseTrackUrls(state.tracks[i]);
+    }
+
+    state.tracks = [];
+    state.currentIndex = -1;
+    state.isPlaying = false;
+    state.isSeeking = false;
+    state.upNext = [];
+    state.history = [];
+    state.shuffledOrder = [];
+    activeTrackId = null;
+    failedTrackIds = {};
+    probeQueue = []; // in-flight probes finish quietly against a detached track
+
+    rebuildShuffledOrder();
+    renderPlaylist();
+    updateNowPlaying(null);
+    updatePlayStateUi();
+    resetSeekUi(null);
+    return removed;
+  }
+
+  /**
+   * deleteLibraryDb() — close our connection and delete the database. Resolves
+   * true/false and never rejects; while it runs, new opens wait for it.
+   */
+  function deleteLibraryDb() {
+    var factory = indexedDbFactory();
+    closeLibraryDb(); // deleteDatabase is blocked while a connection is open
+
+    if (!factory) {
+      return Promise.resolve(false);
+    }
+
+    var request = null;
+    try {
+      request = factory.deleteDatabase(core.DB_NAME);
+    } catch (error) {
+      return Promise.resolve(false);
+    }
+
+    var deletion = new Promise(function (resolve) {
+      request.onsuccess = function () {
+        resolve(true);
+      };
+      request.onerror = function (event) {
+        reportLibraryFailure(storageEventError(event), 'The saved library could not be deleted.');
+        resolve(false);
+      };
+      request.onblocked = function () {
+        setStatus('Waiting for another tab to release the music library\u2026');
+      };
+    });
+
+    pendingDelete = deletion.then(function (deleted) {
+      pendingDelete = null;
+      return deleted;
+    }, function () {
+      pendingDelete = null;
+      return false;
+    });
+    return pendingDelete;
+  }
+
+  /**
+   * clearSiteData() — the #clear-site-data behaviour: discard every queued
+   * write, empty the library (revoking its object URLs), remove the persisted
+   * settings and delete the database. Returns a promise resolving with
+   * {removed, deleted}; it never rejects and never blocks the UI.
+   */
+  function clearSiteData() {
+    libraryGeneration += 1; // queued writes of the old library are now stale
+    libraryDirty = false;
+    saveQueued = false;
+
+    var removed = clearLibrary();
+    clearStoredSettings();
+    refreshStorageMeter();
+
+    return deleteLibraryDb().then(function (deleted) {
+      refreshStorageMeter(); // the browser frees the bytes a moment later
+      return { removed: removed, deleted: deleted };
+    }, function () {
+      return { removed: removed, deleted: false };
+    });
+  }
+
+  /** #clear: empty the playlist and persist the (now empty) library. */
+  function onClearClick() {
+    if (!state.tracks.length) {
+      setStatus('The playlist is already empty.');
+      return 0;
+    }
+    var removed = clearLibrary();
+    refreshStorageMeter();
+    scheduleLibrarySave(); // the cleared library is the new saved state
+    setStatus('Removed ' + countLabel(removed, 'track') + ' from the playlist.');
+    return removed;
+  }
+
+  /** #clear-site-data: the library, the settings and the database. */
+  function onClearSiteDataClick() {
+    var removed = state.tracks.length;
+    clearSiteData();
+    setStatus(
+      removed > 0
+        ? 'Cleared ' + countLabel(removed, 'track') + ' and reset your saved settings.'
+        : 'Site data cleared.'
+    );
+    return removed;
+  }
+
+  /** Wire the storage meter, #clear and #clear-site-data (best effort). */
+  function initLibrary() {
+    refs.storageMeter = byId('storage-meter');
+    refs.storageFill = queryOrNull('[data-meter-fill]');
+    refs.storageText = queryOrNull('[data-meter-text]');
+
+    if (refs.clear) {
+      refs.clear.addEventListener('click', function () {
+        onClearClick();
+      });
+    }
+    if (refs.clearSiteData) {
+      refs.clearSiteData.addEventListener('click', function () {
+        onClearSiteDataClick();
+      });
+    }
+
+    // Deliberately not awaited: measuring storage may not delay the first paint.
+    refreshStorageMeter();
+  }
+
   /* --- Audio element events (only the active element drives the UI) ------ */
 
   function onAudioTimeUpdate(audioEl) {
@@ -1435,7 +2349,8 @@
 
     var track = currentTrack();
     if (!track) {
-      setStatus('Playback error.', true);
+      // Nothing is selected (e.g. the source was released by clear-site-data):
+      // an error here is not worth a message.
       return;
     }
     failedTrackIds[track.id] = true;
@@ -2048,6 +2963,9 @@
     refs.status = byId('status');
     refs.queueToggle = byId('queue-toggle');
     refs.queuePanel = byId('queue-panel');
+    // Header actions
+    refs.clear = byId('clear');
+    refs.clearSiteData = byId('clear-site-data');
     // Player bar
     refs.nowTitle = byId('now-title');
     refs.nowArtist = byId('now-artist');
@@ -2092,12 +3010,21 @@
    *   - saveSettings() is called by every control that changes a persisted value
    *     (volume, mute, shuffle, repeat). It is a no-op until restoreSettings()
    *     ran, so booting never writes defaults back.
-   *   - T9 (IndexedDB load) must call rebuildShuffledOrder() after restoring the
-   *     library: a persisted shuffle=true starts with an empty order.
-   *   - #clear-site-data (T9) calls clearStoredSettings(): it removes the key
-   *     and resets the controls to the defaults without writing them back.
+   *   - #clear-site-data calls clearStoredSettings(): it removes the key and
+   *     resets the controls to the defaults without writing them back.
    *   - Media Session artwork comes from track.coverUrl, so T10 only has to
    *     call updateMediaSessionMetadata(track) once a cover has been extracted.
+   *
+   * Library persistence hooks (T9):
+   *   - state.tracks is the library; the IndexedDB copy is a mirror. Every
+   *     mutation (import/remove/reorder/sort/clear/cover art) must call
+   *     scheduleLibrarySave(); it is async and collapses bursts, so it never
+   *     blocks playback.
+   *   - loadLibrary() fills state.tracks on boot (fresh object URLs, saved
+   *     order) and re-probes durations that were never known. It never plays.
+   *   - clearLibrary() empties everything in memory and revokes every object
+   *     URL; releaseTrackUrls(track) does the same for a single track (T11).
+   *   - refreshStorageMeter() is best effort and never blocks.
    */
   var appApi = {
     state: state,
@@ -2155,6 +3082,24 @@
     isSettingsLoaded: function () {
       return settingsLoaded;
     },
+    // library persistence (IndexedDB)
+    loadLibrary: loadLibrary,
+    saveLibrary: saveLibrary,
+    scheduleLibrarySave: scheduleLibrarySave,
+    libraryRecords: libraryRecords,
+    openLibraryDb: openLibraryDb,
+    closeLibraryDb: closeLibraryDb,
+    deleteLibraryDb: deleteLibraryDb,
+    clearLibrary: clearLibrary,
+    clearSiteData: clearSiteData,
+    releaseTrackUrls: releaseTrackUrls,
+    revokeObjectUrl: revokeObjectUrl,
+    isLibraryLoaded: isLibraryLoaded,
+    isLibraryStorageAvailable: isLibraryStorageAvailable,
+    // storage meter
+    refreshStorageMeter: refreshStorageMeter,
+    formatBytes: formatBytes,
+    sumTrackBytes: sumTrackBytes,
     // media session
     initMediaSession: initMediaSession,
     updateMediaSessionMetadata: updateMediaSessionMetadata,
@@ -2179,10 +3124,14 @@
     initKeyboard();
     initMediaSession();
     initImport();
+    initLibrary(); // storage meter + #clear / #clear-site-data
     renderPlaylist();
     if (typeof window !== 'undefined') {
       window.MusicPlayerApp = appApi;
     }
+    // Restore the saved library last and without awaiting it: the page is
+    // already usable while IndexedDB is opening, and nothing auto-plays.
+    loadLibrary();
   }
 
   if (document.readyState === 'loading') {
