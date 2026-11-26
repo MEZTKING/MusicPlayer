@@ -1,0 +1,30 @@
+/* The look: Record Shop Sleeve. Made by Roundtable from design/DESIGN.md: use only these tokens. */
+@import url("https://fonts.googleapis.com/css2?family=Fraunces:wght@500;700&family=Instrument+Sans:wght@400;600&display=swap");
+
+:root {
+  color-scheme: light dark;
+  --color-background: #f4ede0;
+  --color-surface: #fbf7ee;
+  --color-text: #231b15;
+  --color-muted: #6b5e52;
+  --color-accent: #c23b22;
+  --color-accent-text: #ffffff;
+  --color-groove-line: #d9cdb9;
+  --color-vinyl-black: #0e0b09;
+  --font-display: Fraunces, Georgia, serif;
+  --font-body: "Instrument Sans", system-ui, sans-serif;
+  --radius: 4px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-background: #1c1713;
+    --color-surface: #262019;
+    --color-text: #f1e7d6;
+    --color-muted: #a89a89;
+    --color-accent: #e8694f;
+    --color-accent-text: #1c1713;
+    --color-groove-line: #3a3128;
+    --color-vinyl-black: #0e0b09;
+  }
+}
