@@ -1584,14 +1584,17 @@
     return setupVisualizerFor(audioEl);
   }
 
-  /** A suspended context is silent: ask it to resume, ignore refusals. */
+  /** A paused context is silent: ask it to resume, ignore refusals. */
   function resumeAudioContext(context) {
     var ctx = context || (audioGraph ? audioGraph.context : null);
     if (!ctx || typeof ctx.resume !== 'function') {
       return;
     }
-    if (ctx.state && ctx.state !== 'suspended') {
-      return; // running (or an implementation without a usable state)
+    // 'suspended' (autoplay policy) and Safari's 'interrupted' (a phone call,
+    // another app taking the session) both go silent until resume() is called;
+    // a running context needs nothing and a closed one can never come back.
+    if (ctx.state === 'running' || ctx.state === 'closed') {
+      return;
     }
     try {
       var pending = ctx.resume();

@@ -4472,6 +4472,48 @@ test('cover: the stored cover art comes back after a reload', async () => {
   assert.equal(second.byId('cover-art').getAttribute('src'), track.coverUrl);
 });
 
+test('cover: a background track keeps its art without touching the player bar', async () => {
+  const harness = createSandbox();
+  const pendingRead = deferred();
+  selectFiles(harness, [
+    makeFile('current.mp3', 'audio/mpeg'), // current track, no art at all
+    makeBytesFile('later.mp3', 'audio/mpeg', () => pendingRead.promise)
+  ]);
+
+  clickRow(harness, 0);
+  assert.equal(harness.byId('now-title').textContent, 'current');
+
+  pendingRead.resolve(id3WithCover());
+  await settle();
+
+  const [, later] = harness.app.state.tracks;
+  assert.ok(later.coverBlob, 'the background track kept its parsed art');
+  assert.match(later.coverUrl, /^blob:test\//);
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false,
+    'the player bar still belongs to the current track');
+  assert.equal(harness.byId('cover-art').getAttribute('alt'), '');
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('cover: switching from an art track back to a plain one restores the placeholder', async () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeBytesFile('art.mp3', 'audio/mpeg', id3WithCover()),
+    makeFile('plain.mp3', 'audio/mpeg')
+  ]);
+  await settle();
+
+  clickRow(harness, 0);
+  const artUrl = harness.app.state.tracks[0].coverUrl;
+  assert.equal(harness.byId('cover-art').getAttribute('src'), artUrl);
+
+  clickRow(harness, 1);
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false,
+    'no src means the CSS placeholder glyph shows');
+  assert.equal(harness.byId('cover-art').getAttribute('alt'), '');
+  assert.equal(harness.app.state.tracks[0].coverUrl, artUrl, 'the other track keeps its art');
+});
+
 /* =========================================================================
  * Visualizer (one AudioContext, one analyser, one source per element)
  * ====================================================================== */
@@ -4587,6 +4629,50 @@ test('visualizer: a new active element reuses the context and the analyser', () 
   assert.equal(secondSource.connectCalls.length, connectsBefore, 'it stays connected');
 });
 
+test('visualizer: changing tracks reuses the element, the context and the source', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg')
+  ]);
+  clickRow(harness, 0);
+
+  const audio = primaryAudio(harness);
+  const [context] = harness.audioContexts;
+  const [source] = context.mediaElementSources;
+
+  clickRow(harness, 1);
+
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(primaryAudio(harness), audio, 'one primary element for every track');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
+  assert.equal(harness.audioContexts.length, 1, 'still one AudioContext');
+  assert.equal(context.analysers.length, 1);
+  assert.equal(context.mediaElementSources.length, 1, 'never a second source for the same element');
+  assert.equal(source.disconnectCalls, 0, 'the element that keeps playing is never disconnected');
+  assert.equal(harness.app.getActiveSourceElement(), audio);
+  assert.equal(harness.pendingFrames().length, 1, 'the animation loop keeps running');
+});
+
+test('visualizer: a media error returns the canvas to the idle baseline', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('broken.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  const audio = primaryAudio(harness);
+  assert.equal(harness.pendingFrames().length, 1, 'animating before the error');
+
+  canvasContext(harness).reset();
+  audio.error = { code: 4, message: 'MEDIA_ELEMENT_ERROR: Format error' };
+  audio.emit('error');
+
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.pendingFrames().length, 0, 'no frames are queued for a failed element');
+  const heights = takeBarHeights(harness);
+  assert.ok(heights.length > 0);
+  assert.equal(new Set(heights).size, 1, 'a flat baseline instead of spinning');
+});
+
 test('visualizer: a closed context turns the visualizer off, never a second one', () => {
   const harness = createSandbox();
   selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
@@ -4669,6 +4755,17 @@ test('visualizer: a suspended context is resumed when playback starts', () => {
   const [context] = harness.audioContexts;
   assert.ok(context.resumeCalls >= 1, 'a silent suspended context is woken up');
   assert.equal(context.state, 'running');
+});
+
+test('visualizer: an interrupted (iOS) context is resumed too', () => {
+  const harness = createSandbox({ audioContextState: 'interrupted' });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  const [context] = harness.audioContexts;
+  assert.ok(context.resumeCalls >= 1, 'Safari reports interruptions as "interrupted"');
+  assert.equal(context.state, 'running');
+  assert.equal(harness.pendingFrames().length, 1, 'and the bars animate again');
 });
 
 test('visualizer: the canvas is sized from the CSS box on HiDPI screens', () => {

@@ -148,6 +148,21 @@ test('visualizer canvas has explicit dimensions', () => {
   assert.match(canvasTag, /\sheight="\d+"/);
 });
 
+test('#cover-art starts empty so the placeholder shows until a track has art', () => {
+  const imgTag = (html.match(/<img[^>]*\sid="cover-art"[^>]*>/i) || [])[0];
+  assert.ok(imgTag, '#cover-art should be an <img> element');
+  assert.match(imgTag, /\salt=""/, 'the empty cover is decorative');
+  assert.ok(!/\ssrc\s*=/i.test(imgTag), '#cover-art must not ship with a src');
+  assert.match(html, /<div class="cover-frame">\s*<img id="cover-art"/,
+    'the image should sit inside the cover frame');
+
+  // No src: the <img> hides and the frame's ::after glyph is the placeholder.
+  assert.match(css, /\.cover-art:not\(\[src\]\)\s*\{[^}]*visibility:\s*hidden/,
+    'an image without a src must not draw a broken-image icon');
+  assert.match(css, /\.cover-frame::after\s*\{[^}]*content:/,
+    'the cover frame should draw a placeholder glyph');
+});
+
 test('js/player-core.js is a UMD helper usable as a Node module', () => {
   const core = require(path.join(ROOT, 'js', 'player-core.js'));
   assert.equal(typeof core, 'object');
