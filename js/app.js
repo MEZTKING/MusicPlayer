@@ -5400,7 +5400,9 @@
           startPlayback();
           return;
         }
-        playAudio(getCurrentAudio());
+        // The element the user hears: during a crossfade that is the incoming
+        // one, so a lock-screen play resumes the new track, not the old one.
+        playAudio(getUiAudio());
       },
       pause: function () {
         pausePlayback();
@@ -5441,9 +5443,13 @@
     return !!target.closest('input, textarea, select, button, [contenteditable]');
   }
 
-  /** Seek by `delta` seconds from the current position (keyboard arrows). */
+  /**
+   * Seek by `delta` seconds from the current position (keyboard arrows). Like
+   * the slider, it scrubs the element the user is hearing, which during a
+   * crossfade is the incoming one (getUiAudio), not the fading-out `currentAudio`.
+   */
   function seekBy(delta) {
-    var audio = currentAudio;
+    var audio = getUiAudio();
     if (!audio) {
       return false;
     }
@@ -5590,8 +5596,9 @@
    * keeping their own copies.
    *
    * Playback hooks for the next tasks:
-   *   - transitionTo(track) is the ONLY track-change entry point (T14 adds the
-   *     crossfade ramp inside it and swaps `currentAudio` there).
+   *   - transitionTo(track, {crossfade:true}) is the ONLY track-change entry
+   *     point; it runs the fixed 3-second two-element crossfade ramp and swaps
+   *     `currentAudio` when the fade completes.
    *   - bindAudioEvents(el) / unbindAudioEvents(el) attach/remove the transport
    *     listeners, so a temporary second element can be bound safely.
    *   - getCurrentAudio() creates the primary element lazily on first use.
