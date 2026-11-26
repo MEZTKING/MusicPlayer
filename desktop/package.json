@@ -1,0 +1,23 @@
+{
+  "name": "music-player-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Music Player for Windows: the web player in an Electron window.",
+  "main": "main.js",
+  "author": "Roundtable Hold",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win dir --x64"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.1"
+  },
+  "build": {
+    "appId": "com.roundtable.musicplayer",
+    "productName": "MusicPlayer",
+    "directories": { "output": "../dist/electron" },
+    "files": ["main.js", "www/**/*"],
+    "win": { "target": "dir", "signAndEditExecutable": false }
+  }
+}

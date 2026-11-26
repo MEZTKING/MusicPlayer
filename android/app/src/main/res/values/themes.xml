@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Skeleton launch theme; the token-copied palette arrives with the icon
+         and night-variant polish pass. No AppCompat parent: the app is one
+         code-built WebView. -->
+    <style name="Theme.MusicPlayer" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

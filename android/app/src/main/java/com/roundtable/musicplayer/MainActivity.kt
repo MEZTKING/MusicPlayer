@@ -1,0 +1,251 @@
+/*
+ * The whole Android wrapper: one androidx.activity.ComponentActivity that
+ * builds a WebView in code (no XML layouts, no AppCompat, no Compose) and
+ * serves the untouched web player from this APK's assets.
+ *
+ * The web app is never forked here. scripts/sync-web.js copies index.html plus
+ * the whole css/, design/, fonts/ and js/ trees into this module's assets
+ * directory at build time (android/app/src/main/assets/ is a generated,
+ * gitignored copy), and androidx.webkit's WebViewAssetLoader serves that copy
+ * at https://appassets.androidplatform.net/assets/. Serving it from that origin
+ * instead of a file: URL is what keeps IndexedDB (the saved library) and
+ * localStorage (the saved settings) working exactly as they do in the browser.
+ *
+ * The one native behaviour the page cannot provide itself is the file input:
+ * the phone's picker. onShowFileChooser hands the page's accept list and
+ * multiple flag to the system through FileChooserParams.createIntent() (the
+ * folder input shares the same accept/multiple markup, so it opens the same
+ * multi-audio picker) and reads the result back with parseResult(), which
+ * returns one Uri and a clip-data multi selection alike. No hand-built intent,
+ * no isMultiple(). Every path — pick, cancel, launch failure, a superseded
+ * request — resolves the pending callback exactly once.
+ */
+
+package com.roundtable.musicplayer
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.content.res.AssetManager
+import android.net.Uri
+import android.os.Bundle
+import android.util.Log
+import android.view.ViewGroup
+import android.webkit.MimeTypeMap
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.webkit.WebViewAssetLoader
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+
+    /** The one and only view: built in code, never inflated from XML. */
+    private lateinit var webView: WebView
+
+    /**
+     * The picker callback awaiting the current request, or null. At most one is
+     * pending at a time; a request that supersedes it resolves the old callback
+     * with null first, so no page input is ever left hanging on a lost
+     * callback.
+     */
+    private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
+
+    /** Launches the system picker and hands its result back to the page. */
+    private val fileChooserLauncher: ActivityResultLauncher<Intent> =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            onPickerResult(result.resultCode, result.data)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG) {
+            // Chrome DevTools can only attach to a debuggable WebView, which the
+            // device smoke needs; it is never enabled in a release build.
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+        webView = buildWebView()
+        setContentView(webView)
+        Log.i(TAG, "loading $WEB_APP_URL")
+        webView.loadUrl(WEB_APP_URL)
+    }
+
+    override fun onDestroy() {
+        // Never leave a page input waiting on a callback this activity can no
+        // longer deliver (the documented cancel path for a destroyed activity).
+        resolvePendingFileChooser(null)
+        super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebView(): WebView {
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler(ASSETS_PREFIX, WebAppPathHandler(assets))
+            .build()
+
+        val view = WebView(this)
+        view.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        // The app keeps its library in IndexedDB and its settings in
+        // localStorage, so the WebView needs DOM storage on a real origin —
+        // which is exactly why the assets are served over appassets https.
+        view.settings.javaScriptEnabled = true
+        view.settings.domStorageEnabled = true
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                assetLoader.shouldInterceptRequest(request.url)
+        }
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView?,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams
+            ): Boolean = openSystemPicker(callback, params)
+        }
+        return view
+    }
+
+    /**
+     * Shows the phone's picker for a page <input type="file">. The intent comes
+     * from createIntent(), which already carries the page's audio accept list
+     * and its multiple flag; the result is read back with parseResult().
+     */
+    private fun openSystemPicker(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams
+    ): Boolean {
+        // A second request while one is pending must not drop the first page
+        // callback: resolve it now, then remember the new one.
+        resolvePendingFileChooser(null)
+        return try {
+            val picker = params.createIntent()
+            Log.i(TAG, "onShowFileChooser: opening the system file picker")
+            pendingFileChooser = callback
+            fileChooserLauncher.launch(picker)
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "onShowFileChooser: no picker to launch", error)
+            pendingFileChooser = null
+            callback.onReceiveValue(null)
+            false
+        }
+    }
+
+    /** Parses the picker result and resolves the pending callback exactly once. */
+    private fun onPickerResult(resultCode: Int, data: Intent?) {
+        val picked = try {
+            if (resultCode == Activity.RESULT_OK) {
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            } else {
+                null
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "failed to read the picker result", error)
+            null
+        }
+        resolvePendingFileChooser(picked)
+    }
+
+    /**
+     * Resolves the pending callback (if any) exactly once and clears it. Every
+     * picker path funnels through here: a real selection, a cancellation (a
+     * back press included), a parse failure and a superseded request.
+     */
+    private fun resolvePendingFileChooser(uris: Array<Uri>?) {
+        val callback = pendingFileChooser
+        pendingFileChooser = null
+        callback?.onReceiveValue(uris)
+    }
+
+    companion object {
+        private const val TAG = "MusicPlayer"
+
+        /**
+         * The whole APK assets directory is the web app, so this is the only
+         * URL the wrapper ever loads — the appassets origin, over https.
+         */
+        const val WEB_APP_URL = "https://appassets.androidplatform.net/assets/index.html"
+
+        /** The WebViewAssetLoader route that serves those assets. */
+        private const val ASSETS_PREFIX = "/assets/"
+    }
+}
+
+/**
+ * Serves the synced web app (this APK's assets) on the appassets origin.
+ *
+ * Content types come from an explicit map because Android's own MimeTypeMap has
+ * no entry for .woff2 — the fonts the app ships — and a font handed over as
+ * application/octet-stream is refused by WebView; anything unmapped falls back
+ * to the system map and then to application/octet-stream. A missing path
+ * answers with a real 404 response: never a crash, and never null, which
+ * would let the WebView fall through to a live network request against
+ * appassets.androidplatform.net.
+ */
+private class WebAppPathHandler(private val assets: AssetManager) : WebViewAssetLoader.PathHandler {
+
+    override fun handle(path: String): WebResourceResponse? {
+        // The loader hands over the URL suffix below the prefix; trim
+        // defensively in case it ever arrives with a leading slash.
+        val assetPath = path.trimStart('/')
+        if (assetPath.isEmpty()) {
+            return notFound()
+        }
+        return try {
+            val stream = assets.open(assetPath)
+            WebResourceResponse(mimeTypeFor(assetPath), "utf-8", stream)
+        } catch (error: IOException) {
+            Log.w(TAG, "no APK asset for \"$assetPath\"; answering 404")
+            notFound()
+        }
+    }
+
+    private fun mimeTypeFor(path: String): String {
+        val extension = path.substringAfterLast('.', "").lowercase(Locale.US)
+        WEB_MIME_TYPES[extension]?.let { return it }
+        val systemType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+        return systemType ?: "application/octet-stream"
+    }
+
+    private fun notFound(): WebResourceResponse = WebResourceResponse(
+        "text/plain", "utf-8", HTTP_NOT_FOUND, "Not Found",
+        emptyMap(), ByteArrayInputStream(ByteArray(0))
+    )
+
+    private companion object {
+        private const val TAG = "MusicPlayer"
+        private const val HTTP_NOT_FOUND = 404
+
+        /**
+         * Explicit content types for the copied web app, keyed by extension.
+         * The web sources contain html/css/js, woff2/woff/otf/ttf fonts, svg
+         * art, and the licence/readme texts (txt, md).
+         */
+        private val WEB_MIME_TYPES = mapOf(
+            "html" to "text/html",
+            "css" to "text/css",
+            "js" to "text/javascript",
+            "mjs" to "text/javascript",
+            "woff2" to "font/woff2",
+            "woff" to "font/woff",
+            "otf" to "font/otf",
+            "ttf" to "font/ttf",
+            "svg" to "image/svg+xml",
+            "png" to "image/png",
+            "jpg" to "image/jpeg",
+            "jpeg" to "image/jpeg",
+            "txt" to "text/plain",
+            "md" to "text/markdown"
+        )
+    }
+}
