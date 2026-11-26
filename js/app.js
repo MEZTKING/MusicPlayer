@@ -25,7 +25,8 @@
  *     history list, both rendered from the in-memory queue state
  *   - the sortable column headers (three-state asc -> desc -> none over the
  *     persisted track order) and the session-only compact list density
- * Later tasks add the crossfade.
+ *   - a fixed 3-second two-element crossfade: transitionTo() fades from the
+ *     primary element to a reusable temporary element, then promotes it
  */
 (function () {
   'use strict';
