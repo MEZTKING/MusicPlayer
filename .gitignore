@@ -2,3 +2,28 @@
 
 # Generated audio fixtures (recreate with `node scripts/make-fixtures.js`)
 test/fixtures/
+
+# ---------------------------------------------------------------------------
+# Wrapper build outputs (generated, never committed, never edited by hand)
+#
+# scripts/sync-web.js copies the web player into android/app/src/main/assets/
+# and desktop/www/ at build time; both trees are rebuildable with
+# `node scripts/sync-web.js all`.
+# ---------------------------------------------------------------------------
+
+# Build artefacts that land in dist/ (APK, Windows zip, electron-builder tree)
+dist/
+
+# Android wrapper: generated web copy, gradle/kotlin caches, build output,
+# and the machine-local SDK path (sdk.dir) — never hardcode an SDK path here
+android/app/src/main/assets/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+
+# Electron wrapper: generated web copy, installed dependencies, local builds
+desktop/www/
+desktop/node_modules/
+desktop/dist/
