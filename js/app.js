@@ -2675,7 +2675,20 @@
 
     if (result && typeof result.catch === 'function') {
       result.catch(function (error) {
-        onPlayRejected(audio, error);
+        // A rejection handler must never reject: callers get no promise back
+        // from playAudio(), so anything thrown here would surface as an
+        // unhandled rejection with no explanation for the user.
+        try {
+          onPlayRejected(audio, error);
+        } catch (failure) {
+          try {
+            state.isPlaying = false;
+            updatePlayStateUi();
+            setStatus(playbackErrorMessage(error), true);
+          } catch (ignored) {
+            /* the UI is unusable; there is nothing left to report to */
+          }
+        }
       });
     }
 
@@ -2696,6 +2709,14 @@
     }
     state.isPlaying = false;
     updatePlayStateUi();
+
+    // play() is aborted when the user pauses it (also mid-crossfade, when the
+    // fade is settled and the incoming element paused). That is exactly what
+    // was asked for, so it must not be reported as a playback error.
+    if (error && error.name === 'AbortError' && audioEl && audioEl.paused !== false) {
+      return;
+    }
+
     if (audioEl && audioEl.error && activeTrackId !== null && failedTrackIds[activeTrackId]) {
       // The media-error handler already explained this one in a more useful
       // way; don't replace it with the generic rejection message.
@@ -2873,6 +2894,13 @@
       incoming.muted = state.muted === true;
     } catch (error) {
       /* leave muted where it was */
+    }
+    try {
+      // The ramp ends at silence for the outgoing element, however early the
+      // fade is settled (completion, fallback or an abort-like teardown).
+      outgoing.volume = 0;
+    } catch (error) {
+      /* leave the volume where it was */
     }
 
     currentAudio = incoming;
@@ -4572,9 +4600,10 @@
    * abortCrossfade() — tear the in-flight crossfade down WITHOUT promoting the
    * incoming element. Used when playback itself is being stopped or released
    * mid-fade (clearing the library, removing the current track, clear-site-data):
-   * the incoming element is paused, unloaded and unbound, the ramp is cancelled,
-   * and `currentAudio` falls back to the outgoing element so the caller releases
-   * that one too. Nothing is left playing and no ramp frame survives.
+   * the incoming element is paused, unloaded, unbound and silenced, the ramp is
+   * cancelled, and `currentAudio` falls back to the outgoing element (restored
+   * to the user's volume) so the caller releases that one too. Nothing is left
+   * playing and no ramp frame survives.
    */
   function abortCrossfade() {
     var x = activeCrossfade;
@@ -4589,9 +4618,18 @@
       unbindAudioEvents(x.incoming);
       disconnectVisualizerSource(x.incoming);
       releaseTemporaryAudio(x.incoming);
+      try {
+        x.incoming.volume = 0; // if it is ever resumed, it stays silent
+      } catch (error) {
+        /* leave the volume where it was */
+      }
     }
     if (x.outgoing) {
       currentAudio = x.outgoing;
+      // The ramp may already have turned the outgoing element down. Aborting is
+      // not a fade, so put the fallback element back on the user's volume:
+      // an aborted fade must never leave the track that keeps playing quiet.
+      setElementVolume(x.outgoing, x.targetVolume, state.muted);
     }
     retainSpareAudio(x.incoming);
     return true;
