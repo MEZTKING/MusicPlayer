@@ -1,1 +1,4 @@
 .harness/
+
+# Generated audio fixtures (recreate with `node scripts/make-fixtures.js`)
+test/fixtures/

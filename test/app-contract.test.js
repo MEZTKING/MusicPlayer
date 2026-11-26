@@ -14,7 +14,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
@@ -22,6 +24,8 @@ const ROOT = path.resolve(__dirname, '..');
 const appSource = fs.readFileSync(path.join(ROOT, 'js', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
 const core = require(path.join(ROOT, 'js', 'player-core.js'));
+const makeFixtures = require(path.join(ROOT, 'scripts', 'make-fixtures.js'));
+const FIXTURE_SCRIPT = path.join(ROOT, 'scripts', 'make-fixtures.js');
 
 /* =========================================================================
  * Minimal DOM (only what js/app.js touches)
@@ -7348,4 +7352,289 @@ test('crossfade: manual prev through the playlist order crossfades as well', () 
   assert.equal(harness.app.state.isPlaying, true);
   assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
   assert.deepEqual(harness.consoleErrors, []);
+});
+
+/* =========================================================================
+ * Generated WAV fixtures (scripts/make-fixtures.js)
+ *
+ * The fixtures are the only audio the project ships with (nothing is
+ * committed: test/fixtures/ is gitignored and regenerated on demand). These
+ * tests cover the generator itself, the CLI contract the README documents, and
+ * the app's own import path fed with the real fixture bytes.
+ * ====================================================================== */
+
+/** Parse a RIFF/WAVE file without trusting the code that wrote it. */
+function readWav(buffer) {
+  assert.equal(buffer.toString('ascii', 0, 4), 'RIFF', 'RIFF magic');
+  assert.equal(buffer.readUInt32LE(4), buffer.length - 8, 'the RIFF size covers the rest of the file');
+  assert.equal(buffer.toString('ascii', 8, 12), 'WAVE', 'WAVE form');
+
+  const chunks = [];
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    assert.ok(body + size <= buffer.length, `chunk "${id}" fits inside the file`);
+    chunks.push({ id, size, body });
+    offset = body + size + (size % 2); // chunks are word aligned
+  }
+
+  const fmt = chunks.find((chunk) => chunk.id === 'fmt ');
+  const data = chunks.find((chunk) => chunk.id === 'data');
+  assert.ok(fmt, 'the file has a fmt chunk');
+  assert.ok(data, 'the file has a data chunk');
+  assert.equal(fmt.size, 16, 'a PCM fmt chunk is 16 bytes');
+
+  const format = {
+    audioFormat: buffer.readUInt16LE(fmt.body),
+    channels: buffer.readUInt16LE(fmt.body + 2),
+    sampleRate: buffer.readUInt32LE(fmt.body + 4),
+    byteRate: buffer.readUInt32LE(fmt.body + 8),
+    blockAlign: buffer.readUInt16LE(fmt.body + 12),
+    bitsPerSample: buffer.readUInt16LE(fmt.body + 14),
+    dataBytes: data.size,
+    dataOffset: data.body
+  };
+  format.duration = format.dataBytes / format.byteRate;
+  return { format, chunks };
+}
+
+/** Every 16-bit sample of a mono PCM WAV. */
+function readSamples(buffer, format) {
+  const samples = [];
+  for (let offset = format.dataOffset; offset + 2 <= format.dataOffset + format.dataBytes; offset += 2) {
+    samples.push(buffer.readInt16LE(offset));
+  }
+  return samples;
+}
+
+function fixtureDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'music-player-fixtures-'));
+}
+
+test('fixtures: the generator writes short, valid, distinct WAV files', () => {
+  const dir = fixtureDir();
+  try {
+    const written = makeFixtures.writeFixtures(dir);
+    assert.ok(written.length >= 3, 'a few fixtures are generated');
+    assert.equal(written.length, makeFixtures.FIXTURES.length);
+
+    const durations = new Set();
+    let totalBytes = 0;
+
+    for (const entry of written) {
+      const target = path.join(dir, entry.file);
+      assert.ok(fs.existsSync(target), `${entry.file} exists`);
+      assert.deepEqual(fs.readFileSync(target), entry.bytes, 'the returned bytes are what landed on disk');
+      assert.equal(entry.changed, true, 'a fresh directory gets fresh files');
+      assert.ok(entry.bytes.length < 64 * 1024, `${entry.file} stays small (${entry.bytes.length} bytes)`);
+      totalBytes += entry.bytes.length;
+
+      const { format } = readWav(entry.bytes);
+      assert.equal(format.audioFormat, 1, 'uncompressed PCM');
+      assert.equal(format.channels, 1, 'mono');
+      assert.equal(format.sampleRate, makeFixtures.SAMPLE_RATE);
+      assert.equal(format.bitsPerSample, 16, '16-bit samples');
+      assert.equal(format.blockAlign, (format.channels * format.bitsPerSample) / 8);
+      assert.equal(format.byteRate, format.sampleRate * format.blockAlign);
+      closeTo(format.duration, entry.duration, 0.001, `${entry.file} lasts its declared duration`);
+      assert.ok(format.duration > 0 && format.duration <= 5, 'fixtures stay short');
+
+      // A real tone: audible, never clipping, and faded at both edges so it
+      // does not click when a browser plays it.
+      const samples = readSamples(entry.bytes, format);
+      const peak = samples.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+      assert.ok(peak > 1000, `${entry.file} is not silence (peak ${peak})`);
+      assert.ok(peak < 32767, `${entry.file} leaves headroom and never clips (peak ${peak})`);
+      assert.ok(samples.every((value) => value >= -32768 && value <= 32767), 'samples stay in range');
+      assert.equal(samples[0], 0, 'the tone fades in');
+      assert.equal(samples[samples.length - 1], 0, 'the tone fades out at the end');
+
+      durations.add(entry.duration);
+    }
+
+    assert.equal(durations.size, written.length, 'every fixture has a distinct duration');
+    assert.ok(totalBytes < 256 * 1024, `the whole fixture set is tiny (${totalBytes} bytes)`);
+
+    // The file names also exercise the name parser and the extension whitelist.
+    const parsed = written.map((entry) => core.parseTrackName(entry.file));
+    assert.deepEqual(parsed.map((name) => name.artist), ['Test Tone', 'Test Tone', 'Test Tone', 'Test Tone']);
+    assert.deepEqual(parsed.map((name) => name.title),
+      ['Short Blip', 'One Second', 'Two Seconds', 'Three Seconds'],
+      'the track number is stripped and "Artist - Title" is split');
+    for (const entry of written) {
+      assert.ok(core.isSupportedAudioFile(entry.file), `the app accepts ${entry.file}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fixtures: regenerating is deterministic and leaves up-to-date files alone', () => {
+  const first = fixtureDir();
+  const second = fixtureDir();
+  try {
+    const writtenA = makeFixtures.writeFixtures(first);
+    const againA = makeFixtures.writeFixtures(first);
+    assert.deepEqual(againA.map((entry) => entry.changed), writtenA.map(() => false),
+      'an identical fixture is not rewritten (the generator is idempotent)');
+
+    const writtenB = makeFixtures.writeFixtures(second);
+    assert.equal(writtenB.length, writtenA.length);
+    for (let index = 0; index < writtenA.length; index += 1) {
+      assert.deepEqual(fs.readFileSync(path.join(second, writtenB[index].file)),
+        fs.readFileSync(path.join(first, writtenA[index].file)),
+        `${writtenA[index].file} is byte-identical across runs`);
+      assert.ok(writtenA[index].bytes.equals(makeFixtures.buildWav(makeFixtures.FIXTURES[index])),
+        'buildWav() is a pure function of its spec');
+    }
+  } finally {
+    fs.rmSync(first, { recursive: true, force: true });
+    fs.rmSync(second, { recursive: true, force: true });
+  }
+});
+
+test('fixtures: `node scripts/make-fixtures.js` fills test/fixtures and reports it', () => {
+  const run = (args) => childProcess.execFileSync(process.execPath, [FIXTURE_SCRIPT].concat(args || []), {
+    cwd: ROOT,
+    encoding: 'utf8'
+  });
+
+  const output = run([]);
+  for (const spec of makeFixtures.FIXTURES) {
+    assert.ok(output.indexOf(spec.file) >= 0, `the CLI names ${spec.file}`);
+    const target = path.join(ROOT, 'test', 'fixtures', spec.file);
+    assert.ok(fs.existsSync(target), `the CLI created ${target}`);
+    const { format } = readWav(fs.readFileSync(target));
+    closeTo(format.duration, spec.duration, 0.001, `${spec.file} on disk lasts its duration`);
+  }
+  assert.match(output, /test\/fixtures/, 'the CLI reports the default output directory');
+
+  const secondRun = run([]);
+  assert.equal((secondRun.match(/unchanged/g) || []).length, makeFixtures.FIXTURES.length,
+    'a second run rewrites nothing');
+
+  const dir = fixtureDir();
+  try {
+    const custom = run(['--out', dir]);
+    assert.ok(fs.existsSync(path.join(dir, makeFixtures.FIXTURES[0].file)), '--out writes elsewhere');
+    assert.ok(custom.indexOf(path.basename(dir)) >= 0 || custom.indexOf(dir) >= 0,
+      'the CLI reports the custom directory');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.match(run(['--help']), /Usage: node scripts\/make-fixtures\.js/, '--help documents the CLI');
+
+  let failure = null;
+  try {
+    run(['--nope']);
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure, 'an unknown argument exits non-zero');
+  assert.match(String(failure.stderr || failure.message), /unknown argument: --nope/);
+});
+
+test('fixtures: the app imports the generated WAVs and probes their durations', async () => {
+  const dir = fixtureDir();
+  try {
+    const written = makeFixtures.writeFixtures(dir);
+    const harness = createSandbox();
+    assert.equal(harness.app.state.currentIndex, -1);
+
+    const files = written.map((entry) => {
+      // Real bytes behind a File stand-in: the import path reads them for the
+      // (best-effort) cover scan, exactly like a real File would.
+      const file = makeBytesFile(entry.file, 'audio/wav', entry.bytes);
+      file.size = entry.bytes.length;
+      file.lastModified = 1700000000000;
+      return file;
+    });
+
+    selectFiles(harness, files);
+
+    assert.equal(harness.app.state.tracks.length, written.length, 'every fixture imported');
+    assert.deepEqual(rowTitles(harness), ['Short Blip', 'One Second', 'Two Seconds', 'Three Seconds']);
+    assert.deepEqual(rowArtists(harness), ['Test Tone', 'Test Tone', 'Test Tone', 'Test Tone']);
+    assert.deepEqual(rowDurations(harness), ['--:--', '--:--', '--:--', '--:--'],
+      'durations come from probing, never from the import');
+    assert.equal(harness.byId('empty-state').hidden, true);
+    assert.equal(harness.app.state.currentIndex, -1, 'importing fixtures never starts playback');
+
+    // The browsers read the true length from the WAV header; here the probes are
+    // told what they would report (three run at a time, so feed them in order).
+    for (let index = 0; index < written.length; index += 1) {
+      const probes = harness.audios.filter((element) => element.preload === 'metadata');
+      const probe = probes[index];
+      assert.ok(probe, `a metadata probe was started for ${written[index].file}`);
+      probe.duration = written[index].duration;
+      probe.emit('loadedmetadata');
+      await tick();
+    }
+
+    assert.deepEqual(rowDurations(harness), ['0:00', '0:01', '0:02', '0:03'],
+      'the probed durations reach the rows');
+    assert.deepEqual(
+      Array.from(harness.app.state.tracks, (track) => track.duration),
+      [0.5, 1, 2, 3]
+    );
+
+    // WAVs carry no ID3v2/MP4 tag, so the best-effort cover scan finds nothing
+    // and must not disturb the import or log an error.
+    await settle();
+    assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.coverUrl), [null, null, null, null]);
+    assert.deepEqual(harness.consoleErrors, []);
+    assert.equal(harness.byId('status').classList.contains('is-error'), false);
+    assert.match(harness.byId('status').textContent, /Added 4 tracks/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fixtures: the WAV bytes carry no embedded cover art and never break the parser', () => {
+  for (const spec of makeFixtures.FIXTURES) {
+    const bytes = makeFixtures.buildWav(spec);
+    assert.equal(core.extractCoverArtFromBytes(bytes), null,
+      `${spec.file} has no ID3v2/MP4 cover to find`);
+    // Truncated and header-only inputs must be rejected, not thrown on.
+    assert.equal(core.extractCoverArtFromBytes(bytes.slice(0, 4)), null);
+    assert.equal(core.extractCoverArtFromBytes(bytes.slice(0, 44)), null);
+    assert.equal(core.extractCoverArtFromBytes(new Uint8Array(0)), null);
+  }
+});
+
+test('fixtures: the generated directory is gitignored and the generator is a plain Node script', () => {
+  const ignoreLines = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && line.charAt(0) !== '#')
+    .map((line) => line.replace(/^\//, '').replace(/\/$/, ''));
+  assert.ok(ignoreLines.indexOf('test/fixtures') >= 0,
+    'test/fixtures/ must never be committed — it is regenerated on demand');
+
+  const source = fs.readFileSync(FIXTURE_SCRIPT, 'utf8');
+  assert.match(source, /require\('node:fs'\)/, 'the generator uses Node built-ins only');
+  assert.ok(!/require\('(?!node:)/.test(source), 'the generator has no third-party dependency');
+  assert.ok(!/^\s*(?:import|export)\b/m.test(source), 'the generator is a classic CommonJS script');
+  assert.match(source, /require\.main === module/,
+    'requiring the generator (as these tests do) must not write any file');
+
+  // No randomness and no clock reads outside the comments: the fixtures are
+  // byte-identical on every run.
+  const code = source
+    .split('\n')
+    .filter((line) => !/^\s*(?:\/\/|\*|\/\*)/.test(line))
+    .join('\n');
+  assert.ok(!/Math\.random/.test(code), 'the generator never uses Math.random()');
+  assert.ok(!/Date\.now|new Date\(/.test(code), 'the generator never reads the clock');
+
+  // The CLI entry point the README documents exists and is executable by Node.
+  assert.ok(fs.existsSync(FIXTURE_SCRIPT));
+  const printed = childProcess.execFileSync(process.execPath, [FIXTURE_SCRIPT, '--help'], {
+    cwd: ROOT,
+    encoding: 'utf8'
+  });
+  assert.match(printed, /--out DIR/, 'the CLI documents its --out flag');
 });
