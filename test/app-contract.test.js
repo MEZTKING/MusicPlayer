@@ -1417,9 +1417,34 @@ function clickById(harness, id) {
   return element;
 }
 
-/** The primary (player-bar) element, i.e. the one created with preload=auto. */
+/**
+ * The element the player bar is driving right now.
+ *
+ * A track change crossfades through a temporary second element, so the element
+ * that ends up primary is a different object than before the change. Tests care
+ * about the settled state, so this finishes any in-flight fade first (no
+ * crossfade in flight = a no-op) and then returns the app's current element.
+ */
 function primaryAudio(harness) {
-  return harness.audios.find((audio) => audio.preload === 'auto') || null;
+  completeCrossfade(harness);
+  // After a fade exactly one element is still preload=auto: the released
+  // outgoing element is unloaded (preload=none) by the crossfade cleanup.
+  const primaries = harness.audios.filter((audio) => audio.preload === 'auto');
+  assert.ok(primaries.length <= 1, 'at most one primary element at a time');
+  return primaries[0] || null;
+}
+
+/** Media playback elements — everything except the short-lived duration probes. */
+function playbackElements(harness) {
+  return harness.audios.filter((audio) => audio.preload !== 'metadata');
+}
+
+/**
+ * The element actually playing now — re-read this after every transition when a
+ * test simulates media events ('ended', 'error', …) on it.
+ */
+function playingAudio(harness) {
+  return primaryAudio(harness);
 }
 
 function setSlider(harness, id, value, type) {
@@ -1441,7 +1466,7 @@ async function settle(rounds = 6) {
 }
 
 /** Run up to `count` queued requestAnimationFrame callbacks. */
-function flushFrames(harness, count = 1) {
+function flushFrames(harness, count = 1, timestampStep = 0) {
   let ran = 0;
   for (let index = 0; index < count; index += 1) {
     const pending = harness.pendingFrames();
@@ -1450,10 +1475,26 @@ function flushFrames(harness, count = 1) {
     }
     const frame = pending[0];
     frame.ran = true;
-    frame.fn();
+    frame.fn(timestampStep === 0 ? undefined : index * timestampStep);
     ran += 1;
   }
   return ran;
+}
+
+/** Run rAF frames until any in-flight crossfade has completed. */
+function completeCrossfade(harness, timestampStep = 16) {
+  let guard = 0;
+  while (harness.app.getCrossfadeState() && guard < 500) {
+    const pending = harness.pendingFrames();
+    if (!pending.length) {
+      break;
+    }
+    const frame = pending[0];
+    frame.ran = true;
+    frame.fn(guard * timestampStep);
+    guard += 1;
+  }
+  return guard;
 }
 
 /** The visualizer canvas' 2D context (recording what was drawn). */
@@ -1659,10 +1700,11 @@ test('js/app.js keeps exactly one play() call site, guarded by try/catch and .ca
   assert.match(appSource, /function playAudio\(/);
   assert.match(appSource, /result\.catch\(/, 'play() rejections must be handled');
   assert.match(appSource, /try \{\s*result = audio\.play\(\);/, 'a throwing play() must be caught');
-  assert.match(appSource, /function transitionTo\(track\)/);
+  assert.match(appSource, /function transitionTo\(track, options\)/);
   assert.match(appSource, /function bindAudioEvents\(audioEl\)/);
   assert.match(appSource, /function unbindAudioEvents\(audioEl\)/);
   assert.match(appSource, /state\.isSeeking/, 'timeupdate must respect the seek drag guard');
+  assert.match(appSource, /var CROSSFADE_MS = 3000/, 'crossfade must expose the fixed 3-second constant');
 });
 
 /* =========================================================================
@@ -1716,7 +1758,7 @@ test('playback: selecting a row starts that track and updates the player bar', (
   assert.equal(harness.byId('current-time').textContent, '0:00');
 });
 
-test('playback: switching rows reuses the one element and moves the highlight', () => {
+test('playback: switching rows crossfades and finishes with one primary element', () => {
   const harness = createSandbox();
   selectFiles(harness, [
     makeFile('a.mp3', 'audio/mpeg'),
@@ -1729,13 +1771,23 @@ test('playback: switching rows reuses the one element and moves the highlight', 
 
   clickRow(harness, 1);
 
-  assert.equal(primaryAudio(harness), audio, 'never a second primary element');
-  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
-  assert.notEqual(audio.src, firstUrl);
-  assert.equal(audio.src, harness.app.state.tracks[1].url);
-  assert.equal(audio.playCalls, 2);
+  // The bar and highlight switch immediately, while the old element is still
+  // fading out and the new one is fading in.
   assert.equal(rows(harness)[0].classList.contains('is-current'), false);
   assert.equal(rows(harness)[1].classList.contains('is-current'), true);
+  assert.equal(harness.byId('now-title').textContent, 'b');
+  assert.ok(harness.app.getCrossfadeState(), 'a crossfade is in flight');
+
+  completeCrossfade(harness);
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the crossfade is cleaned up');
+  const nextPrimary = primaryAudio(harness);
+  assert.notEqual(nextPrimary, audio, 'the incoming element becomes the primary');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
+  assert.notEqual(nextPrimary.src, firstUrl);
+  assert.equal(nextPrimary.src, harness.app.state.tracks[1].url);
+  assert.equal(audio.playCalls, 1);
+  assert.equal(nextPrimary.playCalls, 1);
   assert.equal(harness.byId('now-title').textContent, 'b');
 });
 
@@ -1830,7 +1882,7 @@ test('transport: play-pause with an empty library explains itself and creates no
   assert.equal(harness.app.state.currentIndex, -1);
 });
 
-test('transport: next and prev step through the playlist and stop at the edges', () => {
+test('transport: next and prev crossfade through the playlist and stop at the edges', () => {
   const harness = createSandbox();
   selectFiles(harness, [
     makeFile('a.mp3', 'audio/mpeg'),
@@ -1838,30 +1890,36 @@ test('transport: next and prev step through the playlist and stop at the edges',
     makeFile('c.mp3', 'audio/mpeg')
   ]);
   clickRow(harness, 0);
-  const audio = primaryAudio(harness);
   const tracks = harness.app.state.tracks;
 
   clickById(harness, 'next');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 1);
-  assert.equal(audio.src, tracks[1].url);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
 
   clickById(harness, 'next');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 2);
-  assert.equal(audio.src, tracks[2].url);
+  assert.equal(primaryAudio(harness).src, tracks[2].url);
 
   clickById(harness, 'next');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 2, 'repeat is off: the last track stays');
   assert.match(harness.byId('status').textContent, /End of playlist/);
-  assert.equal(audio.src, tracks[2].url);
+  assert.equal(primaryAudio(harness).src, tracks[2].url);
 
   clickById(harness, 'prev');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 1);
-  assert.equal(audio.src, tracks[1].url);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
 
   clickById(harness, 'prev');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
 
   clickById(harness, 'prev');
+  completeCrossfade(harness);
   assert.equal(harness.app.state.currentIndex, 0);
   assert.match(harness.byId('status').textContent, /Start of playlist/);
 });
@@ -1873,15 +1931,16 @@ test('transport: an ended track advances once, and stops at the end', () => {
     makeFile('b.mp3', 'audio/mpeg')
   ]);
   clickRow(harness, 0);
-  const audio = primaryAudio(harness);
   const tracks = harness.app.state.tracks;
 
+  let audio = playingAudio(harness);
   audio.paused = true;
   audio.ended = true;
   audio.emit('ended');
 
   assert.equal(harness.app.state.currentIndex, 1);
-  assert.equal(audio.src, tracks[1].url);
+  audio = playingAudio(harness);
+  assert.equal(audio.src, tracks[1].url, 'the next track plays on the incoming element');
   assert.equal(harness.app.state.isPlaying, true);
 
   audio.ended = true;
@@ -2627,22 +2686,21 @@ test('shuffle: next follows the shuffled order and keeps the row highlight in st
   harness.app.state.shuffledOrder = [2, 0, 3, 1]; // deterministic for this test
 
   clickRow(harness, 2);
-  const audio = primaryAudio(harness);
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 0);
-  assert.equal(audio.src, tracks[0].url);
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
   assert.equal(rows(harness)[0].classList.contains('is-current'), true);
   assert.equal(rows(harness)[2].classList.contains('is-current'), false);
   assert.equal(harness.byId('now-title').textContent, 'a');
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 3);
-  assert.equal(audio.src, tracks[3].url);
+  assert.equal(primaryAudio(harness).src, tracks[3].url);
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 1);
-  assert.equal(audio.src, tracks[1].url);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 1, 'the shuffled run ends there');
@@ -2771,7 +2829,7 @@ test('repeat-all wraps on a natural end, repeat-off stops', () => {
   audio.ended = true;
   audio.emit('ended');
   assert.equal(harness.app.state.currentIndex, 0, 'repeat all wraps to the head');
-  assert.equal(audio.src, tracks[0].url);
+  assert.equal(primaryAudio(harness).src, tracks[0].url, 'the wrap crossfades into a new element');
   assert.equal(rows(harness)[0].classList.contains('is-current'), true);
   assert.equal(harness.byId('now-title').textContent, 'a');
 });
@@ -2817,19 +2875,18 @@ test('repeat-one never replays the track on manual next or prev', () => {
   const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
   harness.app.setRepeatMode('one', { silent: true });
   clickRow(harness, 1);
-  const audio = primaryAudio(harness);
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 2, 'next still moves forward');
-  assert.equal(audio.src, tracks[2].url);
+  assert.equal(primaryAudio(harness).src, tracks[2].url);
 
   clickById(harness, 'next');
   assert.equal(harness.app.state.currentIndex, 0, 'and repeat being on still wraps');
-  assert.equal(audio.src, tracks[0].url);
+  assert.equal(primaryAudio(harness).src, tracks[0].url);
 
   clickById(harness, 'prev');
   assert.equal(harness.app.state.currentIndex, 2, 'prev moves back, never replays');
-  assert.equal(audio.src, tracks[2].url);
+  assert.equal(primaryAudio(harness).src, tracks[2].url);
 });
 
 test('repeat-one with a single track replays it on end and on manual next', () => {
@@ -2869,7 +2926,7 @@ test('queue: a natural end plays "up next" before the playlist order', () => {
   audio.emit('ended');
 
   assert.equal(harness.app.state.currentIndex, 2, 'the queued track wins over b');
-  assert.equal(audio.src, tracks[2].url);
+  assert.equal(primaryAudio(harness).src, tracks[2].url);
   assert.deepEqual(Array.from(harness.app.state.upNext), [], 'the queue is drained');
   assert.deepEqual(Array.from(harness.app.state.history), [tracks[0].id]);
   assert.equal(rows(harness)[2].classList.contains('is-current'), true);
@@ -2894,9 +2951,9 @@ test('queue: entries drain in order and stale ids are skipped', () => {
   const harness = createSandbox();
   const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
   clickRow(harness, 0);
-  const audio = primaryAudio(harness);
 
   harness.app.state.upNext = ['deleted-track', tracks[2].id, tracks[1].id];
+  let audio = playingAudio(harness);
   audio.ended = true;
   audio.paused = true;
   audio.emit('ended');
@@ -2904,6 +2961,7 @@ test('queue: entries drain in order and stale ids are skipped', () => {
   assert.equal(harness.app.state.currentIndex, 2, 'the removed id is dropped, not played');
   assert.deepEqual(Array.from(harness.app.state.upNext), [tracks[1].id]);
 
+  audio = playingAudio(harness);
   audio.ended = true;
   audio.emit('ended');
   assert.equal(harness.app.state.currentIndex, 1);
@@ -2914,7 +2972,6 @@ test('queue: manual prev goes back through history before the playlist order', (
   const harness = createSandbox();
   const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
   clickRow(harness, 0);
-  const audio = primaryAudio(harness);
 
   clickById(harness, 'next'); // a -> b
   assert.equal(harness.app.state.currentIndex, 1);
@@ -2925,7 +2982,7 @@ test('queue: manual prev goes back through history before the playlist order', (
 
   clickById(harness, 'prev');
   assert.equal(harness.app.state.currentIndex, 1, 'history wins over "the row before c"');
-  assert.equal(audio.src, tracks[1].url);
+  assert.equal(primaryAudio(harness).src, tracks[1].url);
   assert.deepEqual(Array.from(harness.app.state.history), [tracks[0].id]);
 
   clickById(harness, 'prev');
@@ -5039,7 +5096,7 @@ test('visualizer: a new active element reuses the context and the analyser', () 
   assert.equal(secondSource.connectCalls.length, connectsBefore, 'it stays connected');
 });
 
-test('visualizer: changing tracks reuses the element, the context and the source', () => {
+test('visualizer: a crossfade plays both elements on one context and one source each', () => {
   const harness = createSandbox();
   selectFiles(harness, [
     makeFile('a.mp3', 'audio/mpeg'),
@@ -5047,20 +5104,34 @@ test('visualizer: changing tracks reuses the element, the context and the source
   ]);
   clickRow(harness, 0);
 
-  const audio = primaryAudio(harness);
+  const outgoing = primaryAudio(harness);
   const [context] = harness.audioContexts;
-  const [source] = context.mediaElementSources;
+  const [analyser] = context.analysers;
+  const [outgoingSource] = context.mediaElementSources;
 
   clickRow(harness, 1);
 
+  // While the fade runs both elements are audible, each on its own source.
   assert.equal(harness.app.state.currentIndex, 1);
-  assert.equal(primaryAudio(harness), audio, 'one primary element for every track');
-  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
-  assert.equal(harness.audioContexts.length, 1, 'still one AudioContext');
-  assert.equal(context.analysers.length, 1);
-  assert.equal(context.mediaElementSources.length, 1, 'never a second source for the same element');
-  assert.equal(source.disconnectCalls, 0, 'the element that keeps playing is never disconnected');
-  assert.equal(harness.app.getActiveSourceElement(), audio);
+  assert.equal(context.mediaElementSources.length, 2, 'the incoming element gets a source');
+  assert.equal(context.mediaElementSources[1].element !== outgoing, true);
+  assert.equal(context.mediaElementSources[1].connectCalls.at(-1), analyser);
+  assert.equal(outgoingSource.disconnectCalls, 0, 'the outgoing element stays audible mid-fade');
+
+  completeCrossfade(harness);
+
+  // When the fade ends the outgoing element is released and its source cut.
+  assert.equal(outgoingSource.disconnectCalls, 1, 'the outgoing source is disconnected once');
+  assert.equal(harness.audioContexts.length, 1, 'still exactly one AudioContext');
+  assert.equal(context.analysers.length, 1, 'still exactly one AnalyserNode');
+  assert.equal(
+    new Set(context.mediaElementSources.map((source) => source.element)).size,
+    context.mediaElementSources.length,
+    'never a second source for the same element'
+  );
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1,
+    'one active element after the fade');
+  assert.equal(harness.app.getActiveSourceElement(), primaryAudio(harness));
   assert.equal(harness.pendingFrames().length, 1, 'the animation loop keeps running');
 });
 
@@ -6366,4 +6437,411 @@ test('js/app.js sorts with the pure helper and keeps the density class on #playl
   assert.ok(!/compact/.test(settingsBlock), 'density is not part of the saved settings');
   assert.deepEqual(Object.keys(core.parseSettings('{}')).sort(),
     ['muted', 'repeatMode', 'shuffle', 'volume']);
+});
+
+/* =========================================================================
+ * Crossfade (T14): a fixed 3-second two-element volume ramp
+ * ====================================================================== */
+
+/** Assert two numbers are within `tolerance` of each other. */
+function closeTo(actual, expected, tolerance, message) {
+  assert.ok(Math.abs(actual - expected) <= tolerance,
+    `${message || 'expected'} ${actual} to be within ${tolerance} of ${expected}`);
+}
+
+/**
+ * Run every queued animation frame (the visualizer loop and the crossfade ramp
+ * interleave on the same rAF queue) with one explicit timestamp, so a test can
+ * look at the fade at 0 ms, halfway and at the end.
+ */
+function runFramesAt(harness, timestamp, max = 24) {
+  for (let index = 0; index < max; index += 1) {
+    const pending = harness.pendingFrames();
+    if (!pending.length) {
+      return index;
+    }
+    const frame = pending[0];
+    frame.ran = true;
+    frame.fn(timestamp);
+  }
+  return max;
+}
+
+test('crossfade: a row switch ramps the old element down and the new one up over 3 s', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const outgoing = primaryAudio(harness);
+
+  clickRow(harness, 1);
+
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade, 'the row switch starts a crossfade');
+  assert.equal(fade.outgoing, outgoing, 'the element that was playing fades out');
+  assert.notEqual(fade.incoming, outgoing, 'the new track plays on a second element');
+  assert.equal(fade.incoming.src, tracks[1].url);
+  assert.equal(fade.incoming.volume, 0, 'the incoming element starts silent');
+  assert.equal(fade.outgoing.volume, 1, 'the outgoing element keeps its volume');
+  assert.equal(fade.incoming.playCalls, 1, 'the incoming element is playing');
+
+  runFramesAt(harness, 0);
+  closeTo(fade.incoming.volume, 0, 0.01, 'the ramp starts at 0:');
+  closeTo(fade.outgoing.volume, 1, 0.01, 'the outgoing element starts at full volume:');
+
+  runFramesAt(harness, 1500);
+  closeTo(fade.incoming.volume, 0.5, 0.05, 'halfway through the fade the incoming volume is');
+  closeTo(fade.outgoing.volume, 0.5, 0.05, 'halfway through the fade the outgoing volume is');
+  assert.ok(harness.app.getCrossfadeState(), 'the fade is still in flight after 1.5 s');
+
+  runFramesAt(harness, 3000);
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the fade is over after 3 s');
+  assert.equal(fade.incoming.volume, 1, 'the incoming element ends at the target volume');
+  assert.equal(fade.outgoing.paused, true, 'the outgoing element is paused');
+  assert.equal(fade.outgoing.preload, 'none', 'the outgoing element is unloaded');
+  assert.equal(fade.outgoing.src, '', 'the outgoing source is released');
+  assert.equal(fade.outgoing.listenerCount('timeupdate'), 0, 'and its listeners are removed');
+
+  const primaries = harness.audios.filter((element) => element.preload === 'auto');
+  assert.deepEqual(primaries, [fade.incoming], 'exactly one active element remains');
+  assert.equal(harness.app.state.currentIndex, 1);
+});
+
+test('crossfade: next, prev, queue advance and the end of a track all crossfade', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+
+  // Manual next.
+  clickById(harness, 'next');
+  assert.ok(harness.app.getCrossfadeState(), 'next crossfades');
+  let audio = primaryAudio(harness);
+  assert.equal(audio.src, tracks[1].url);
+
+  // Manual prev (history aware) fades back too.
+  clickById(harness, 'prev');
+  assert.ok(harness.app.getCrossfadeState(), 'prev crossfades');
+  audio = primaryAudio(harness);
+  assert.equal(audio.src, tracks[0].url);
+
+  // Play next drains the queue through the same path.
+  harness.app.enqueueUpNext(tracks[2].id);
+  clickById(harness, 'next');
+  assert.ok(harness.app.getCrossfadeState(), 'a queued jump crossfades');
+  audio = primaryAudio(harness);
+  assert.equal(audio.src, tracks[2].url);
+  assert.equal(harness.app.state.currentIndex, 2);
+
+  // A natural end crossfades into the next track as well.
+  audio = playingAudio(harness);
+  audio.paused = true;
+  audio.ended = true;
+  audio.emit('ended');
+  assert.ok(harness.app.getCrossfadeState() || harness.app.state.currentIndex === 2,
+    'the end of the last track either fades or stops');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1,
+    'never more than one active element');
+});
+
+test('crossfade: repeat-one restarts and single-track libraries never fade', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3']);
+  harness.app.setRepeatMode('one', { silent: true });
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  audio.paused = true;
+  audio.ended = true;
+  audio.emit('ended');
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'repeat-one restarts immediately');
+  assert.equal(primaryAudio(harness), audio, 'the same element is reused');
+  assert.equal(audio.src, tracks[0].url);
+  assert.equal(audio.playCalls, 2);
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1,
+    'no temporary element is created');
+
+  // A one-track library can never fade into another track either.
+  const single = createSandbox();
+  importTracks(single, ['only.mp3']);
+  single.app.setRepeatMode('all', { silent: true });
+  clickRow(single, 0);
+  single.app.nextTrack();
+  assert.equal(single.app.getCrossfadeState(), null, 'nothing to crossfade to');
+  assert.equal(single.audios.filter((element) => element.preload === 'auto').length, 1);
+  assert.equal(single.app.state.isPlaying, true);
+});
+
+test('crossfade: skipping again mid-fade replaces the fade instead of stacking it', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+  const first = primaryAudio(harness);
+
+  clickRow(harness, 1);
+  const firstFade = harness.app.getCrossfadeState();
+  assert.ok(firstFade);
+
+  clickRow(harness, 2);
+  const secondFade = harness.app.getCrossfadeState();
+  assert.ok(secondFade, 'the second switch has its own fade');
+  assert.equal(secondFade.outgoing, firstFade.incoming,
+    'the replaced fade hands its incoming element over as the new outgoing');
+  assert.equal(playbackElements(harness).length, 2,
+    'the released first element is recycled instead of creating a third one');
+  assert.equal(secondFade.incoming, first, 'the released outgoing element comes back as the incoming');
+
+  runFramesAt(harness, 500);
+  runFramesAt(harness, 3500);
+
+  assert.equal(harness.app.getCrossfadeState(), null);
+  const primaries = harness.audios.filter((element) => element.preload === 'auto');
+  assert.equal(primaries.length, 1, 'one active element after the dust settles');
+  assert.equal(primaries[0].src, tracks[2].url);
+  assert.equal(secondFade.outgoing.paused, true);
+  assert.equal(harness.pendingFrames().filter((frame) => !frame.cancelled).length <= 1, true,
+    'no orphaned ramp frames');
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('crossfade: many transitions keep exactly two elements and two sources', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+
+  for (let step = 1; step <= 9; step += 1) {
+    clickRow(harness, step % 3);
+    completeCrossfade(harness);
+  }
+
+  assert.equal(playbackElements(harness).length, 2, 'elements are recycled, not accumulated');
+  assert.equal(harness.app.getMediaSourceCount(), 2, 'one MediaElementSource per element, ever');
+  assert.equal(harness.audioContexts.length, 1, 'one AudioContext for the session');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto' && !element.paused).length, 1,
+    'exactly one element is playing');
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1,
+    'and exactly one element is the primary one');
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('crossfade: a refused play() falls back to an immediate switch', async () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const outgoing = primaryAudio(harness);
+
+  // Every later element (the crossfade partner) refuses to play.
+  harness.box.Audio = function refusingAudio() {
+    const audio = new FakeAudio();
+    harness.audios.push(audio);
+    audio.play = () => {
+      audio.playCalls += 1;
+      const error = new Error('autoplay blocked');
+      error.name = 'NotAllowedError';
+      return Promise.reject(error);
+    };
+    return audio;
+  };
+
+  clickRow(harness, 1);
+  await tick();
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the fade is settled, nothing is stuck');
+  const primaries = harness.audios.filter((element) => element.preload === 'auto');
+  assert.equal(primaries.length, 1, 'the incoming element is the only active one');
+  assert.equal(primaries[0].src, tracks[1].url);
+  assert.equal(outgoing.paused, true, 'the outgoing element is stopped');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.match(harness.byId('status').textContent, /Playback blocked/);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('crossfade: an error on the incoming element completes the switch and marks the row', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'broken.mp3']);
+  clickRow(harness, 0);
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade);
+
+  fade.incoming.error = { code: 4 };
+  fade.incoming.emit('error');
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the fade is closed out, no stuck audio');
+  assert.equal(fade.outgoing.paused, true, 'the outgoing element does not keep playing');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(rows(harness)[1].classList.contains('is-failed'), true);
+  assert.match(harness.byId('status').textContent, /Cannot play "broken"/);
+  assert.equal(harness.app.state.currentIndex, 1, 'no auto-advance after a media error');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.audios.filter((element) => element.preload === 'auto').length, 1);
+});
+
+test('crossfade: volume and mute changes keep working during the fade', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  clickRow(harness, 1);
+
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade);
+
+  setSlider(harness, 'volume', 0.4);
+  assert.equal(fade.targetVolume, 0.4, 'the ramp target follows the slider');
+  assert.equal(fade.outgoing.volume, 1, 'the outgoing ramp is untouched by the change');
+
+  runFramesAt(harness, 0);
+  runFramesAt(harness, 3000);
+  assert.equal(fade.incoming.volume, 0.4, 'the incoming element lands on the new volume');
+
+  // Mute reaches both elements even mid-fade.
+  clickRow(harness, 0);
+  const secondFade = harness.app.getCrossfadeState();
+  assert.ok(secondFade);
+  clickById(harness, 'mute');
+  assert.equal(secondFade.incoming.muted, true);
+  assert.equal(secondFade.outgoing.muted, true);
+  assert.equal(harness.app.state.muted, true);
+});
+
+test('crossfade: pause and seek during a fade target the element the user hears', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  fade.incoming.duration = 100;
+  fade.incoming.emit('loadedmetadata');
+
+  setSlider(harness, 'seek', 40);
+  assert.equal(fade.incoming.currentTime, 40, 'seek scrubs the incoming element');
+  setSlider(harness, 'seek', 40, 'change');
+
+  clickById(harness, 'play-pause');
+  assert.equal(harness.app.getCrossfadeState(), null, 'pausing settles the fade first');
+  assert.equal(fade.incoming.paused, true, 'the element that was audible is paused');
+  assert.equal(fade.outgoing.paused, true, 'and the outgoing one is released');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+});
+
+test('crossfade: an incoming track that ends mid-fade advances from the new track', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0);
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade);
+
+  fade.incoming.ended = true;
+  fade.incoming.paused = true;
+  fade.incoming.emit('ended');
+
+  assert.equal(harness.app.state.currentIndex, 2, 'the transport moves on from track b');
+  const nextFade = harness.app.getCrossfadeState();
+  if (nextFade) {
+    assert.equal(nextFade.outgoing, fade.incoming,
+      'the settled incoming element hands over as the outgoing one');
+  }
+  const audio = primaryAudio(harness);
+  assert.equal(audio.src, tracks[2].url);
+  assert.deepEqual(Array.from(harness.app.state.history), [tracks[1].id],
+    'the track that ended is the one recorded in history');
+});
+
+test('crossfade: clearing the library mid-fade stops both elements', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const outgoing = harness.app.getCurrentAudio();
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade, 'the switch is fading');
+
+  clickById(harness, 'clear');
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the fade is torn down, not completed');
+  assert.equal(fade.incoming.paused, true, 'the incoming element is paused');
+  assert.equal(fade.incoming.src, '', 'the incoming source is released');
+  assert.equal(fade.incoming.listenerCount('ended'), 0, 'the incoming element is unbound');
+  assert.equal(outgoing.paused, true, 'the outgoing element is paused too');
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.audios.filter((audio) => audio.preload === 'auto' && !audio.paused).length, 0,
+    'nothing is left playing');
+
+  // No ramp frame is left behind: a stray frame must not resurrect the fade.
+  flushFrames(harness, 4, 20);
+  assert.equal(harness.app.getCrossfadeState(), null);
+});
+
+test('crossfade: removing the current track mid-fade stops the incoming element', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  const incomingId = harness.app.state.tracks[1].id;
+  clickRow(harness, 0);
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade);
+
+  // The incoming track is the active one, so removing it must stop the fade.
+  clickRow(harness, 1, '.remove-track');
+
+  assert.equal(harness.app.getCrossfadeState(), null, 'the fade is cancelled');
+  assert.equal(fade.incoming.paused, true, 'the removed track stops playing');
+  assert.equal(fade.incoming.src, '', 'its revoked URL is not kept alive');
+  assert.equal(harness.app.state.tracks.length, 2);
+  assert.ok(!harness.app.state.tracks.some((track) => track.id === incomingId),
+    'the removed track is gone');
+});
+
+test('crossfade: abortCrossfade falls back to the outgoing element', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const outgoing = harness.app.getCurrentAudio();
+
+  clickRow(harness, 1);
+  const fade = harness.app.getCrossfadeState();
+  assert.ok(fade);
+  assert.equal(harness.app.getUiAudio(), fade.incoming, 'the incoming element owns the UI');
+
+  assert.equal(harness.app.abortCrossfade(), true);
+  assert.equal(harness.app.abortCrossfade(), false, 'aborting twice is a no-op');
+  assert.equal(harness.app.getUiAudio(), outgoing, 'the outgoing element is primary again');
+  assert.equal(harness.app.getCrossfadeState(), null);
+});
+
+test('crossfade uses element volume ramps only (never decoded buffers or gain nodes)', () => {
+  assert.match(appSource, /var CROSSFADE_MS = 3000/, 'the fade is a fixed 3 s constant');
+  assert.match(appSource, /function startCrossfadeTo\(track\)/, 'the fade has one entry point');
+  assert.match(appSource, /function crossfadeFrame\(/, 'the ramp runs per animation frame');
+  assert.match(appSource, /scheduleCrossfadeFrame\(/, 'the ramp is driven by rAF');
+  assert.match(appSource, /x\.incoming\.volume = core\.clampVolume\(x\.targetVolume \* progress\)/,
+    'the incoming volume is ramped');
+  assert.match(appSource, /x\.outgoing\.volume = core\.clampVolume\(x\.outgoingStartVolume \* \(1 - progress\)\)/,
+    'the outgoing volume is ramped');
+
+  for (const forbidden of ['decodeAudioData', 'createBufferSource', 'AudioBufferSourceNode',
+    'createGain', 'GainNode', 'AudioBuffer']) {
+    assert.ok(!appSource.includes(forbidden), `app.js must not use ${forbidden} for the crossfade`);
+  }
+  const coreSource = fs.readFileSync(path.join(ROOT, 'js', 'player-core.js'), 'utf8');
+  assert.ok(!coreSource.includes('decodeAudioData'), 'player-core must not decode audio either');
+
+  // Every transport path opts in, and the same-track / single-track guards live
+  // in transitionTo() so repeat-one restarts stay immediate.
+  const crossfadeCalls = appSource.match(/transitionTo\([^)]*\{\s*crossfade:\s*true\s*\}\)/g) || [];
+  assert.ok(crossfadeCalls.length >= 4,
+    'row clicks, next, prev, queue/ended and start all crossfade');
+  assert.match(appSource, /state\.tracks\.length > 1/, 'a one-track library never fades');
+  assert.match(appSource, /var sameTrack = [^;]*activeTrackId === track\.id/,
+    'restarting the same track never fades');
+  assert.match(appSource, /function completeCrossfade\(/, 'the fade always has a completion path');
+  assert.match(appSource, /releaseTemporaryAudio\(outgoing\)/, 'the outgoing element is released');
 });

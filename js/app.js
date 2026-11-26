@@ -50,6 +50,9 @@
    */
   var COVER_CONCURRENCY = 2;
 
+  /** v1 crossfade: always on and always this long (two-element volume ramp). */
+  var CROSSFADE_MS = 3000;
+
   /** AnalyserNode size for the visualizer (256 -> 128 frequency bins). */
   var VISUALIZER_FFT_SIZE = 256;
 
@@ -232,6 +235,26 @@
 
   /** One entry per audio element that has transport listeners: {el, handlers}. */
   var audioBindings = [];
+
+  /**
+   * In-flight crossfade, or null. A crossfade keeps the previous primary
+   * element as `outgoing`, plays the new track in a temporary `incoming`
+   * element, and ramps their volumes with requestAnimationFrame. At the end
+   * `incoming` becomes the new primary element and `outgoing` is released.
+   *
+   *   {incoming, outgoing, targetVolume, outgoingStartVolume, startTime,
+   *    frameId, finished}
+   */
+  var activeCrossfade = null;
+
+  /**
+   * The released element of the last crossfade, kept for the next one.
+   *
+   * Every fade needs a second element; reusing this one (and, with it, its one
+   * MediaElementSource) keeps a long session at exactly two audio elements and
+   * two sources no matter how often the user skips.
+   */
+  var spareAudio = null;
 
   /* --- Visualizer bookkeeping ------------------------------------------- */
 
@@ -2300,7 +2323,7 @@
       state.upNext = step.upNext;
       var track = trackById(step.trackId);
       if (track) {
-        transitionTo(track);
+        transitionTo(track, { crossfade: true });
         played = true;
         break;
       }
@@ -2321,7 +2344,7 @@
       state.history = step.history;
       var track = trackById(step.trackId);
       if (track && track.id !== activeTrackId) {
-        transitionTo(track);
+        transitionTo(track, { crossfade: true });
         played = true;
         break;
       }
@@ -2332,8 +2355,117 @@
 
   /* --- Playback: the primary audio element ------------------------------ */
 
+  /**
+   * True when `audioEl` is the element that should drive the player UI.
+   *
+   * During a crossfade the incoming element is already the selected track, so
+   * its timeupdate/play/pause/ended events own the seek bar and play state; the
+   * outgoing element is ignored even though it is still the `currentAudio`
+   * reference until the fade completes.
+   */
   function isActiveAudio(audioEl) {
-    return !!audioEl && audioEl === currentAudio;
+    if (!audioEl) {
+      return false;
+    }
+    if (activeCrossfade) {
+      if (audioEl === activeCrossfade.incoming) {
+        return true;
+      }
+      if (audioEl === activeCrossfade.outgoing) {
+        return false;
+      }
+    }
+    return audioEl === currentAudio;
+  }
+
+  /**
+   * The element the player controls (seek, play/pause) should currently target:
+   * the incoming crossfade element while a fade is in flight, otherwise the
+   * primary element.
+   */
+  function getUiAudio() {
+    if (activeCrossfade && activeCrossfade.incoming) {
+      return activeCrossfade.incoming;
+    }
+    return currentAudio;
+  }
+
+  /** True when `audioEl` is the temporary element of the in-flight crossfade. */
+  function isCrossfadeIncoming(audioEl) {
+    return !!audioEl && !!activeCrossfade && activeCrossfade.incoming === audioEl;
+  }
+
+  /** Set an audio element's volume/muted state without ever throwing. */
+  function setElementVolume(audioEl, volume, muted) {
+    if (!audioEl) {
+      return;
+    }
+    try {
+      audioEl.volume = core.clampVolume(volume);
+    } catch (error) {
+      /* a refused volume assignment must not break playback */
+    }
+    try {
+      audioEl.muted = muted === undefined ? state.muted === true : muted === true;
+    } catch (error) {
+      /* a refused muted assignment must not break playback */
+    }
+  }
+
+  /** Create (or reuse) the temporary audio element a crossfade needs. */
+  function createTemporaryAudioElement() {
+    if (spareAudio) {
+      var reused = spareAudio;
+      spareAudio = null;
+      return reused;
+    }
+    try {
+      return new Audio();
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** Keep a released crossfade element for the next fade instead of dropping it. */
+  function retainSpareAudio(audioEl) {
+    if (audioEl && audioEl !== currentAudio) {
+      spareAudio = audioEl;
+    }
+  }
+
+  /** Pause, unload and detach a temporary audio element after a crossfade. */
+  function releaseTemporaryAudio(audioEl) {
+    if (!audioEl) {
+      return;
+    }
+    try {
+      if (typeof audioEl.pause === 'function') {
+        audioEl.pause();
+      }
+    } catch (error) {
+      /* already stopped */
+    }
+    try {
+      if (typeof audioEl.removeAttribute === 'function') {
+        audioEl.removeAttribute('src');
+      } else {
+        audioEl.src = '';
+      }
+    } catch (error) {
+      /* already released */
+    }
+    try {
+      if (typeof audioEl.load === 'function') {
+        audioEl.load();
+      }
+    } catch (error) {
+      /* release is best effort */
+    }
+    try {
+      audioEl.preload = 'none';
+    } catch (error) {
+      /* release is best effort */
+    }
   }
 
   function indexOfTrackId(id) {
@@ -2472,17 +2604,32 @@
     audioBindings.splice(audioBindings.indexOf(binding), 1);
   }
 
-  /** Push state.volume / state.muted onto the element (if it exists yet). */
+  /**
+   * Push state.volume / state.muted onto the active element(s).
+   *
+   * Outside a crossfade this is the primary element. During a crossfade the
+   * ramp owns the outgoing volume, so only `muted` is applied to the outgoing
+   * element; the incoming element's ramp target is updated and it keeps being
+   * ramped by the next animation frame.
+   */
   function applyVolume() {
+    var targetVolume = core.clampVolume(state.volume);
+
+    if (activeCrossfade) {
+      activeCrossfade.targetVolume = targetVolume;
+      if (activeCrossfade.incoming) {
+        setElementVolume(activeCrossfade.incoming, activeCrossfade.incoming.volume, state.muted);
+      }
+      if (activeCrossfade.outgoing) {
+        setElementVolume(activeCrossfade.outgoing, activeCrossfade.outgoing.volume, state.muted);
+      }
+      return;
+    }
+
     if (!currentAudio) {
       return; // getCurrentAudio() applies the stored values when it creates it
     }
-    try {
-      currentAudio.volume = core.clampVolume(state.volume);
-      currentAudio.muted = state.muted === true;
-    } catch (error) {
-      /* A refused volume assignment must not break playback. */
-    }
+    setElementVolume(currentAudio, targetVolume, state.muted);
   }
 
   /** Derive "is it playing" from the element when it can tell us. */
@@ -2536,6 +2683,13 @@
   }
 
   function onPlayRejected(audioEl, error) {
+    // A failed crossfade play falls back to an immediate switch: make the
+    // incoming element the primary one (and clean up the outgoing element), then
+    // report the failure against the selected track.
+    if (isCrossfadeIncoming(audioEl)) {
+      completeCrossfade();
+    }
+
     if (audioEl && !isActiveAudio(audioEl)) {
       return; // a superseded element: its failure is not the user's problem
     }
@@ -2564,6 +2718,12 @@
   }
 
   function pausePlayback() {
+    // Pausing during a fade first completes the switch so the incoming element
+    // becomes the single primary element; then pausing it pauses the music the
+    // user is actually hearing.
+    if (activeCrossfade) {
+      completeCrossfade();
+    }
     state.isPlaying = false;
     if (currentAudio && typeof currentAudio.pause === 'function') {
       try {
@@ -2575,18 +2735,192 @@
     updatePlayStateUi();
   }
 
+  /* --- Crossfade (two-element volume ramp, fixed 3-second fade) ---------- */
+
+  function crossfadeNow(timestamp) {
+    if (typeof timestamp === 'number' && isFinite(timestamp) && timestamp >= 0) {
+      return timestamp;
+    }
+    try {
+      if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+        return performance.now();
+      }
+    } catch (error) {
+      /* fall through */
+    }
+    try {
+      if (typeof Date !== 'undefined' && Date && typeof Date.now === 'function') {
+        return Date.now();
+      }
+    } catch (error) {
+      /* fall through */
+    }
+    return 0;
+  }
+
+  function scheduleCrossfadeFrame(callback) {
+    try {
+      if (typeof requestAnimationFrame === 'function') {
+        return requestAnimationFrame(callback);
+      }
+    } catch (error) {
+      /* fall through to setTimeout */
+    }
+    try {
+      if (typeof setTimeout === 'function') {
+        return setTimeout(function () {
+          callback(crossfadeNow());
+        }, 16);
+      }
+    } catch (error) {
+      return null;
+    }
+    return null;
+  }
+
+  function cancelCrossfadeFrame(frameId) {
+    if (frameId === null || frameId === undefined) {
+      return;
+    }
+    try {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+        return;
+      }
+    } catch (error) {
+      /* fall through */
+    }
+    try {
+      if (typeof clearTimeout === 'function') {
+        clearTimeout(frameId);
+      }
+    } catch (error) {
+      /* already gone */
+    }
+  }
+
+  function beginCrossfadeRamp() {
+    if (!activeCrossfade || activeCrossfade.frameId !== null) {
+      return;
+    }
+    activeCrossfade.frameId = scheduleCrossfadeFrame(crossfadeFrame);
+  }
+
   /**
-   * transitionTo(track) — the single track-change entry point.
+   * One animation frame of the crossfade: fade the outgoing element down and
+   * the incoming element up. Volume ramps only; no decoded buffers or gain
+   * nodes are involved.
+   */
+  function crossfadeFrame(timestamp) {
+    var x = activeCrossfade;
+    if (!x || x.finished) {
+      return;
+    }
+
+    var now = crossfadeNow(timestamp);
+    if (x.startTime === null) {
+      x.startTime = now;
+    }
+    var elapsed = now - x.startTime;
+    if (elapsed < 0) {
+      elapsed = 0;
+    }
+    var progress = Math.min(1, elapsed / CROSSFADE_MS);
+
+    try {
+      x.incoming.volume = core.clampVolume(x.targetVolume * progress);
+    } catch (error) {
+      /* keep the previous volume */
+    }
+    try {
+      x.outgoing.volume = core.clampVolume(x.outgoingStartVolume * (1 - progress));
+    } catch (error) {
+      /* keep the previous volume */
+    }
+
+    if (progress >= 1) {
+      completeCrossfade();
+      return;
+    }
+
+    x.frameId = scheduleCrossfadeFrame(crossfadeFrame);
+  }
+
+  /**
+   * Finish (or cancel) the in-flight crossfade immediately. The incoming
+   * element becomes the one primary element at full volume, the outgoing
+   * element is paused/unloaded/disconnected, and no further ramp frames run.
+   */
+  function completeCrossfade() {
+    var x = activeCrossfade;
+    if (!x || x.finished) {
+      return;
+    }
+    x.finished = true;
+    activeCrossfade = null;
+    cancelCrossfadeFrame(x.frameId);
+
+    var incoming = x.incoming;
+    var outgoing = x.outgoing;
+
+    try {
+      incoming.volume = core.clampVolume(x.targetVolume);
+    } catch (error) {
+      /* leave the volume where it was */
+    }
+    try {
+      incoming.muted = state.muted === true;
+    } catch (error) {
+      /* leave muted where it was */
+    }
+
+    currentAudio = incoming;
+    unbindAudioEvents(outgoing);
+    disconnectVisualizerSource(outgoing);
+    releaseTemporaryAudio(outgoing);
+    retainSpareAudio(outgoing);
+
+    state.isPlaying = deriveIsPlaying(incoming);
+    updatePlayStateUi();
+    syncSeekUi(incoming);
+  }
+
+  /**
+   * transitionTo(track, options?) — the single track-change entry point.
    *
    * Loads `track.url` into the primary element, refreshes the player bar, the
    * row highlight and the seek UI, then starts playback with a handled play()
-   * promise. A future crossfade adds its volume ramp in here; nothing else in
-   * the app is allowed to assign currentAudio.src.
+   * promise. With `{crossfade:true}` and a different current track, the old
+   * primary element becomes the outgoing element and the new track plays in a
+   * temporary second element while the two volumes are ramped over
+   * CROSSFADE_MS. Repeat-one restarts of the same track, single-track libraries
+   * and first play all stay immediate.
    */
-  function transitionTo(track) {
+  function transitionTo(track, options) {
     if (!track || !track.url) {
       setStatus('That track cannot be played.', true);
       return null;
+    }
+
+    var crossfadeRequested = !!(options && options.crossfade);
+    var sameTrack = !!currentAudio && activeTrackId === track.id;
+    var canCrossfade = crossfadeRequested &&
+      !!currentAudio &&
+      !!currentAudio.src &&
+      state.tracks.length > 1 &&
+      !sameTrack;
+
+    if (!canCrossfade) {
+      return immediateTransitionTo(track);
+    }
+    return startCrossfadeTo(track);
+  }
+
+  function immediateTransitionTo(track) {
+    // If a previous crossfade is still ramping, settle it first so the incoming
+    // element becomes the current one before the next source is loaded.
+    if (activeCrossfade) {
+      completeCrossfade();
     }
 
     var audio = getCurrentAudio();
@@ -2609,9 +2943,79 @@
       return audio;
     }
 
-    applyVolume();
+    setElementVolume(audio, state.volume, state.muted);
     playAudio(audio);
     return audio;
+  }
+
+  function startCrossfadeTo(track) {
+    // Replace any in-flight fade first. This also makes the previous incoming
+    // element the current one, which is the correct outgoing element for this
+    // new transition.
+    if (activeCrossfade) {
+      completeCrossfade();
+    }
+
+    var outgoing = getCurrentAudio();
+    if (!outgoing) {
+      return immediateTransitionTo(track);
+    }
+
+    setActiveTrack(track);
+    clearTrackFailure(track);
+    state.isSeeking = false;
+
+    updateNowPlaying(track);
+    updateActiveRow();
+    resetSeekUi(track);
+
+    var incoming = createTemporaryAudioElement();
+    if (!incoming) {
+      return immediateTransitionTo(track);
+    }
+
+    incoming.preload = 'auto';
+    incoming.volume = 0;
+    incoming.muted = state.muted === true;
+    bindAudioEvents(incoming);
+
+    var targetVolume = core.clampVolume(state.volume);
+    var crossfade = {
+      incoming: incoming,
+      outgoing: outgoing,
+      targetVolume: targetVolume,
+      outgoingStartVolume: targetVolume,
+      startTime: null,
+      frameId: null,
+      finished: false
+    };
+    activeCrossfade = crossfade;
+
+    try {
+      incoming.src = track.url;
+    } catch (error) {
+      activeCrossfade = null;
+      unbindAudioEvents(incoming);
+      releaseTemporaryAudio(incoming);
+      retainSpareAudio(incoming);
+      setStatus('That track cannot be played.', true);
+      return immediateTransitionTo(track);
+    }
+
+    // Route the incoming element through the analyser while keeping the
+    // outgoing element connected, so both stay audible through the fade.
+    setupVisualizerFor(incoming, { keepPrevious: true });
+
+    playAudio(incoming);
+
+    if (activeCrossfade !== crossfade) {
+      // play() threw synchronously: onPlayRejected has already completed the
+      // crossfade and made the incoming element current.
+      return incoming;
+    }
+
+    beginCrossfadeRamp();
+    return incoming;
   }
 
   /* --- Player bar UI ---------------------------------------------------- */
@@ -3206,7 +3610,7 @@
 
   /** Mirror the element's position onto #current-time / #duration / #seek. */
   function syncSeekUi(audioEl) {
-    var audio = audioEl || currentAudio;
+    var audio = audioEl || getUiAudio();
     var duration = knownDuration(audio);
     var currentTime = audio ? numberOr(audio.currentTime, 0) : 0;
     if (currentTime < 0 || !isFinite(currentTime)) {
@@ -3248,7 +3652,7 @@
     if (percent === null) {
       return null;
     }
-    var duration = knownDuration(currentAudio);
+    var duration = knownDuration(getUiAudio());
     if (duration <= 0) {
       return null;
     }
@@ -3261,7 +3665,8 @@
    * user's finger. change ends the drag and re-syncs the labels.
    */
   function onSeekInput() {
-    if (!currentAudio) {
+    var audio = getUiAudio();
+    if (!audio) {
       return;
     }
     var target = seekTargetSeconds();
@@ -3270,7 +3675,7 @@
     }
     state.isSeeking = true;
     try {
-      currentAudio.currentTime = target;
+      audio.currentTime = target;
     } catch (error) {
       state.isSeeking = false;
       return;
@@ -3281,18 +3686,19 @@
   }
 
   function onSeekChange() {
-    if (currentAudio) {
+    var audio = getUiAudio();
+    if (audio) {
       var target = seekTargetSeconds();
       if (target !== null) {
         try {
-          currentAudio.currentTime = target;
+          audio.currentTime = target;
         } catch (error) {
           /* the element refused this position; keep the last known one */
         }
       }
     }
     state.isSeeking = false;
-    syncSeekUi(currentAudio);
+    syncSeekUi(audio);
   }
 
   function onVolumeInput() {
@@ -4161,8 +4567,40 @@
     }
   }
 
+  /**
+   * abortCrossfade() — tear the in-flight crossfade down WITHOUT promoting the
+   * incoming element. Used when playback itself is being stopped or released
+   * mid-fade (clearing the library, removing the current track, clear-site-data):
+   * the incoming element is paused, unloaded and unbound, the ramp is cancelled,
+   * and `currentAudio` falls back to the outgoing element so the caller releases
+   * that one too. Nothing is left playing and no ramp frame survives.
+   */
+  function abortCrossfade() {
+    var x = activeCrossfade;
+    if (!x) {
+      return false;
+    }
+    x.finished = true;
+    activeCrossfade = null;
+    cancelCrossfadeFrame(x.frameId);
+
+    if (x.incoming) {
+      unbindAudioEvents(x.incoming);
+      disconnectVisualizerSource(x.incoming);
+      releaseTemporaryAudio(x.incoming);
+    }
+    if (x.outgoing) {
+      currentAudio = x.outgoing;
+    }
+    retainSpareAudio(x.incoming);
+    return true;
+  }
+
   /** Pause the primary element and release the media it is holding. */
   function releaseAudioSource() {
+    // A fade in flight means a second element is audible: stop it too, or the
+    // music would keep playing after the library it belongs to is gone.
+    abortCrossfade();
     state.isPlaying = false;
     if (!currentAudio) {
       return;
@@ -4377,6 +4815,11 @@
     if (!isActiveAudio(audioEl)) {
       return;
     }
+    if (isCrossfadeIncoming(audioEl)) {
+      // The selected track ended before the fade finished. Complete the switch
+      // first so the transport advances from the selected track, not the old one.
+      completeCrossfade();
+    }
     state.isPlaying = false;
     updatePlayStateUi();
     advanceToNext('ended');
@@ -4388,9 +4831,18 @@
    * not cascade through the library.
    */
   function onAudioError(audioEl) {
+    if (isCrossfadeIncoming(audioEl)) {
+      completeCrossfade();
+      handleAudioError(audioEl);
+      return;
+    }
     if (!isActiveAudio(audioEl)) {
       return;
     }
+    handleAudioError(audioEl);
+  }
+
+  function handleAudioError(audioEl) {
     state.isPlaying = false;
     updatePlayStateUi();
 
@@ -4455,7 +4907,7 @@
       setStatus('End of playlist.', false);
       return false;
     }
-    transitionTo(state.tracks[index]);
+    transitionTo(state.tracks[index], { crossfade: true });
     return true;
   }
 
@@ -4482,7 +4934,7 @@
       setStatus('Start of playlist.');
       return false;
     }
-    transitionTo(state.tracks[index]);
+    transitionTo(state.tracks[index], { crossfade: true });
     return true;
   }
 
@@ -4493,7 +4945,7 @@
       setStatus(EMPTY_LIBRARY);
       return false;
     }
-    transitionTo(state.tracks[index]);
+    transitionTo(state.tracks[index], { crossfade: true });
     return true;
   }
 
@@ -4502,7 +4954,7 @@
       setStatus(EMPTY_LIBRARY);
       return;
     }
-    var playing = currentAudio ? deriveIsPlaying(currentAudio) : state.isPlaying;
+    var playing = currentAudio ? deriveIsPlaying(getUiAudio()) : state.isPlaying;
     if (playing) {
       pausePlayback();
       return;
@@ -4511,7 +4963,7 @@
       startPlayback();
       return;
     }
-    playAudio(getCurrentAudio());
+    playAudio(getUiAudio());
   }
 
   /* --- Transport wiring ------------------------------------------------- */
@@ -4541,13 +4993,16 @@
       return;
     }
 
-    if (index === state.currentIndex && currentAudio && currentAudio.src) {
+    if (activeTrackId === track.id) {
       // Re-selecting the current row resumes / restarts it, it does not fade.
       clearTrackFailure(track);
-      playAudio(currentAudio);
+      var uiAudio = getUiAudio();
+      if (uiAudio && uiAudio.src && !deriveIsPlaying(uiAudio)) {
+        playAudio(uiAudio);
+      }
       return;
     }
-    transitionTo(track);
+    transitionTo(track, { crossfade: true });
   }
 
   function initPlayback() {
@@ -5245,6 +5700,14 @@
     playAudio: playAudio,
     pausePlayback: pausePlayback,
     togglePlayPause: togglePlayPause,
+    getCrossfadeState: function () {
+      return activeCrossfade;
+    },
+    completeCrossfade: completeCrossfade,
+    abortCrossfade: abortCrossfade,
+    getUiAudio: getUiAudio,
+    isActiveAudio: isActiveAudio,
+    releaseAudioSource: releaseAudioSource,
     nextTrack: function () {
       return goToNext(true);
     },
@@ -5254,7 +5717,7 @@
       if (!track) {
         return false;
       }
-      transitionTo(track);
+      transitionTo(track, { crossfade: true });
       return true;
     },
     updateActiveRow: updateActiveRow,
