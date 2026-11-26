@@ -362,6 +362,18 @@ class FakeElement {
     return null;
   }
 
+  /**
+   * Layout geometry for the drag & drop tests. Every element reports a 20px
+   * tall box unless a test sets `_rect`; that is enough to pick "above" or
+   * "below" a row's midpoint from a clientY value.
+   */
+  getBoundingClientRect() {
+    if (this._rect) {
+      return this._rect;
+    }
+    return { top: 0, left: 0, right: 100, bottom: 20, width: 100, height: 20 };
+  }
+
   /** Canvas 2D context (the visualizer is the only canvas in the shell). */
   getContext(type) {
     if (String(type) !== '2d') {
@@ -1467,6 +1479,100 @@ function meterFill(harness) {
 
 function meterText(harness) {
   return harness.doc.querySelector('[data-meter-text]');
+}
+
+/* --- Helpers for the playlist-editing (T11) tests ---------------------- */
+
+/** Run every queued setTimeout callback (the export URL revoke lives there). */
+function runTimers(harness) {
+  const pending = harness.pendingTimers();
+  for (const timer of pending) {
+    timer.fn();
+  }
+  return pending.length;
+}
+
+/** A File stand-in with text() — what the .m3u importer reads. */
+function makeTextFile(name, text, type = 'audio/x-mpegurl') {
+  const file = makeFile(name, type);
+  file.textBody = String(text);
+  file.textCalls = 0;
+  file.text = function text() {
+    file.textCalls += 1;
+    return Promise.resolve(file.textBody);
+  };
+  return file;
+}
+
+/** The rows still visible after the #search filter (`.is-filtered` hidden). */
+function visibleRowTitles(harness) {
+  return rows(harness)
+    .filter((row) => !row.classList.contains('is-filtered'))
+    .map((row) => row.querySelector('.track-title').textContent);
+}
+
+/**
+ * Drag one playlist row onto another and drop it above ('before') or below
+ * ('after') the target's midpoint. The fake DOM does not bubble, so the events
+ * are dispatched on #playlist with `target` set to the real row.
+ */
+function dragRow(harness, fromIndex, toIndex, where = 'before') {
+  const list = rows(harness);
+  const source = list[fromIndex];
+  const target = list[toIndex];
+  if (!source || !target) {
+    throw new Error(`no row for ${fromIndex} -> ${toIndex}`);
+  }
+  const transfer = {
+    types: ['text/plain'],
+    data: {},
+    effectAllowed: '',
+    dropEffect: '',
+    setData(key, value) {
+      transfer.data[key] = value;
+    },
+    getData(key) {
+      return transfer.data[key];
+    }
+  };
+  const list_ = harness.byId('playlist');
+  list_.dispatchEvent({ type: 'dragstart', target: source, dataTransfer: transfer });
+  const rect = target.getBoundingClientRect();
+  const clientY = where === 'after' ? rect.top + rect.height : rect.top + 1;
+  list_.dispatchEvent({ type: 'dragover', target, dataTransfer: transfer, clientY });
+  list_.dispatchEvent({ type: 'drop', target, dataTransfer: transfer, clientY });
+  list_.dispatchEvent({ type: 'dragend', target: source, dataTransfer: transfer });
+  return { source, target, transfer };
+}
+
+/** Capture the <a download> elements the export creates. */
+function captureDownloads(harness) {
+  const downloads = [];
+  const originalCreate = harness.doc.createElement;
+  harness.doc.createElement = (tagName) => {
+    const element = originalCreate(tagName);
+    if (String(tagName).toLowerCase() === 'a') {
+      downloads.push(element);
+    }
+    return element;
+  };
+  return downloads;
+}
+
+/** Type into #search the way a user does (input event on the field). */
+function typeSearch(harness, value) {
+  const input = harness.byId('search');
+  input.value = value;
+  input.dispatchEvent({ type: 'input', target: input });
+  return input;
+}
+
+/** Select a .m3u file through the hidden #m3u-input. */
+function selectM3U(harness, file) {
+  const input = harness.byId('m3u-input');
+  input.files = [file];
+  input.dispatchEvent({ type: 'change', target: input });
+  return input;
 }
 
 /** A stored record with the documented shape (see the IndexedDB section). */
@@ -4815,4 +4921,699 @@ test('js/app.js draws the visualizer from one audio graph and never decodes audi
   assert.match(appSource, /var mediaSources = new Map\(\)/, 'sources are keyed by element');
   assert.match(appSource, /requestAnimationFrame/, 'the bars are drawn on rAF');
   assert.ok(!/AudioContext[\s\S]{0,80}decodeAudioData/.test(appSource));
+});
+
+/* =========================================================================
+ * Playlist editing: drag reordering, removal, search and .m3u (T11)
+ * ====================================================================== */
+
+test('editing: every row is draggable and carries a .remove-track action', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  const [first, second] = rows(harness);
+  assert.equal(first.getAttribute('draggable'), 'true');
+  assert.equal(second.getAttribute('draggable'), 'true');
+  assert.equal(first.getAttribute('data-index'), '0');
+  assert.equal(second.getAttribute('data-index'), '1');
+
+  const remove = first.querySelector('.remove-track');
+  assert.ok(remove, 'the row exposes a remove button');
+  assert.equal(remove.getAttribute('type'), 'button');
+  assert.equal(remove.getAttribute('aria-label'), 'Remove a');
+  assert.match(remove.className, /row-action/);
+});
+
+test('reorder: dragging a row down moves the track and renumbers the order', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  const ids = Array.from(tracks, (track) => track.id);
+
+  dragRow(harness, 0, 2, 'after'); // a lands below c
+
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.title), ['b', 'c', 'a']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2]);
+  assert.deepEqual(rowIds(harness), [ids[1], ids[2], ids[0]], 'the same track objects moved');
+  assert.deepEqual(
+    rows(harness).map((row) => row.querySelector('.track-index').textContent),
+    ['1', '2', '3']
+  );
+  assert.match(harness.byId('status').textContent, /Moved "a" to position 3/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.equal(rows(harness).some((row) => row.classList.contains('is-dragging')), false);
+  assert.equal(rows(harness).some((row) => row.classList.contains('is-drop-target')), false);
+});
+
+test('reorder: dragging a row up drops it above the target', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  dragRow(harness, 2, 0, 'before');
+
+  assert.deepEqual(rowTitles(harness), ['c', 'a', 'b']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2]);
+});
+
+test('reorder: dropping a row back onto itself changes nothing', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  harness.byId('status').textContent = '';
+
+  dragRow(harness, 1, 1, 'before'); // "before b" is where b already is
+  dragRow(harness, 1, 0, 'after'); // "after a" is also where b already is
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c']);
+  assert.equal(harness.byId('status').textContent, '', 'no move, no status message');
+});
+
+test('reorder: a drop on the space below the last row moves the track to the end', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  const source = rows(harness)[0];
+  const transfer = { types: ['text/plain'], setData() {}, getData() { return ''; } };
+  const list = harness.byId('playlist');
+  list.dispatchEvent({ type: 'dragstart', target: source, dataTransfer: transfer });
+  list.dispatchEvent({ type: 'dragover', target: list, dataTransfer: transfer, clientY: 900 });
+  list.dispatchEvent({ type: 'drop', target: list, dataTransfer: transfer, clientY: 900 });
+  list.dispatchEvent({ type: 'dragend', target: source, dataTransfer: transfer });
+
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+});
+
+test('reorder: OS file drags are left to the importer and never reorder rows', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  // A Files drag: the importer handles it, the reorder handlers do nothing.
+  const transfer = { types: ['Files'], files: [], setData() {}, getData() { return ''; } };
+  const list = harness.byId('playlist');
+  list.dispatchEvent({ type: 'dragover', target: rows(harness)[0], dataTransfer: transfer, clientY: 900 });
+  list.dispatchEvent({ type: 'drop', target: rows(harness)[0], dataTransfer: transfer, clientY: 900 });
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b']);
+});
+
+test('reorder: a drag that ends without a drop leaves the order alone', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  const source = rows(harness)[0];
+
+  harness.byId('playlist').dispatchEvent({ type: 'dragstart', target: source, dataTransfer: { types: [], setData() {} } });
+  harness.byId('playlist').dispatchEvent({ type: 'dragend', target: source });
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c']);
+  assert.equal(source.classList.contains('is-dragging'), false, 'the drag state is cleared');
+});
+
+test('reorder: the new order is persisted and survives a reload', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg'),
+    makeFile('c.mp3', 'audio/mpeg')
+  ]);
+  await tick();
+
+  dragRow(harness, 2, 0, 'before');
+  await settle();
+
+  const stored = idb.dump();
+  assert.deepEqual(Array.from(stored, (record) => record.name).sort(), ['a.mp3', 'b.mp3', 'c.mp3']);
+  const byOrder = stored.slice().sort((left, right) => left.order - right.order);
+  assert.deepEqual(Array.from(byOrder, (record) => record.name), ['c.mp3', 'a.mp3', 'b.mp3']);
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+  assert.deepEqual(rowTitles(next), ['c', 'a', 'b']);
+  assert.deepEqual(Array.from(next.app.state.tracks, (track) => track.order), [0, 1, 2]);
+});
+
+test('reorder: the shuffle permutation stays valid after a move', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3']);
+  harness.app.setShuffle(true, { silent: true });
+
+  dragRow(harness, 3, 0, 'before');
+
+  const order = Array.from(harness.app.state.shuffledOrder).sort((left, right) => left - right);
+  assert.deepEqual(order, [0, 1, 2, 3], 'still a permutation of the library');
+});
+
+test('reorder: the highlight and current index follow the moved track', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 0); // play a
+  const audio = primaryAudio(harness);
+  const url = audio.src;
+
+  dragRow(harness, 0, 2, 'after'); // a moves to the end
+
+  assert.equal(harness.app.state.currentIndex, 2);
+  assert.equal(harness.app.state.tracks[2].title, 'a');
+  assert.equal(audio.src, url, 'the audio element is untouched');
+  assert.equal(audio.paused, false, 'playback continues');
+  assert.equal(rows(harness)[2].classList.contains('is-current'), true);
+  assert.equal(rows(harness)[0].classList.contains('is-current'), false);
+});
+
+test('remove: the row action drops the track, revokes its URLs and renumbers', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  const removedUrl = tracks[1].url;
+  const keptUrl = tracks[0].url;
+
+  clickRow(harness, 1, '.remove-track');
+
+  assert.deepEqual(rowTitles(harness), ['a', 'c']);
+  assert.equal(harness.app.state.tracks.length, 2);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1]);
+  assert.deepEqual(harness.revoked, [removedUrl], 'the audio URL is revoked');
+  assert.ok(harness.revoked.indexOf(keptUrl) < 0, 'the surviving track keeps its URL');
+  assert.equal(harness.byId('empty-state').hidden, true);
+  assert.match(harness.byId('status').textContent, /Removed "b"/);
+  assert.equal(harness.app.state.currentIndex, -1, 'nothing was selected');
+  assert.equal(primaryAudio(harness), null, 'removing never starts playback');
+});
+
+test('remove: the stored record is deleted from IndexedDB', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', name: 'a.mp3', title: 'Alpha', order: 0 }),
+    storedTrack({ id: 'b', name: 'b.mp3', title: 'Beta', order: 1 }),
+    storedTrack({ id: 'c', name: 'c.mp3', title: 'Gamma', order: 2 })
+  ]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+  assert.equal(idb.dump().length, 3);
+
+  clickRow(harness, 1, '.remove-track'); // remove Beta
+  await settle();
+
+  const stored = idb.dump();
+  assert.deepEqual(Array.from(stored, (record) => record.title), ['Alpha', 'Gamma']);
+  assert.deepEqual(
+    stored.slice().sort((left, right) => left.order - right.order).map((record) => record.order),
+    [0, 1]
+  );
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+  assert.deepEqual(rowTitles(next), ['Alpha', 'Gamma'], 'the removal survived the reload');
+});
+
+test('remove: the current track stops playback and clears the player bar', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.equal(audio.paused, false);
+
+  clickRow(harness, 0, '.remove-track');
+
+  assert.equal(audio.paused, true, 'the element was paused');
+  assert.equal(audio.srcRemoved, true, 'the revoked media was released');
+  assert.equal(harness.app.state.isPlaying, false);
+  assert.equal(harness.app.state.currentIndex, -1);
+  assert.equal(harness.app.state.tracks[0].id, harness.app.state.tracks[0].id);
+  assert.equal(rowTitles(harness).length, 1);
+  assert.equal(harness.byId('now-title').textContent, 'Nothing playing');
+  assert.equal(harness.byId('now-artist').textContent, '\u2014');
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false);
+  assert.equal(harness.byId('play-pause').getAttribute('aria-pressed'), 'false');
+  assert.equal(harness.byId('play-pause').classList.contains('is-playing'), false);
+  assert.equal(harness.byId('current-time').textContent, '0:00');
+  assert.equal(harness.byId('duration').textContent, '0:00');
+  assert.equal(harness.byId('seek').value, '0');
+  assert.equal(rows(harness)[0].classList.contains('is-current'), false);
+});
+
+test('remove: deleting another track keeps playing and keeps the highlight right', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 2); // play c
+  const audio = primaryAudio(harness);
+  const url = audio.src;
+
+  clickRow(harness, 0, '.remove-track'); // remove a
+
+  assert.equal(audio.paused, false, 'playback continues');
+  assert.equal(audio.src, url, 'the current source is untouched');
+  assert.equal(harness.app.state.currentIndex, 1, 'c moved up one row');
+  assert.equal(harness.app.state.tracks[1].title, 'c');
+  assert.equal(rows(harness)[1].classList.contains('is-current'), true);
+  assert.equal(harness.byId('now-title').textContent, 'c');
+});
+
+test('remove: removing the last track shows the empty state', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['only.mp3']);
+
+  clickRow(harness, 0, '.remove-track');
+
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.match(harness.byId('status').textContent, /The playlist is empty/);
+});
+
+test('remove: the queue and history entries for that track are pruned', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  harness.app.enqueueUpNext(tracks[1].id, 'end');
+  harness.app.recordPlayedTrack(tracks[1].id);
+  assert.deepEqual(Array.from(harness.app.state.upNext), [tracks[1].id]);
+  assert.deepEqual(Array.from(harness.app.state.history), [tracks[1].id]);
+
+  clickRow(harness, 1, '.remove-track');
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), []);
+  assert.deepEqual(Array.from(harness.app.state.history), []);
+});
+
+test('remove: a track with cover art revokes the cover URL as well', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', coverBlob: fakeBlob(300, 'image/png'), title: 'Alpha', order: 0 }),
+    storedTrack({ id: 'b', title: 'Beta', order: 1 })
+  ]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+
+  const track = harness.app.state.tracks[0];
+  const liveUrls = [track.coverUrl, track.url];
+  assert.ok(track.coverUrl && track.url);
+  clickRow(harness, 0, '.remove-track');
+
+  assert.deepEqual(harness.revoked.slice().sort(), liveUrls.slice().sort());
+  await settle();
+  const stored = idb.dump();
+  assert.deepEqual(Array.from(stored, (record) => record.title), ['Beta']);
+});
+
+test('remove: a stale remove click (no matching row) is a quiet no-op', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  const row = rows(harness)[0];
+  const orphanButton = harness.doc.createElement('button');
+  orphanButton.className = 'remove-track';
+  orphanButton.setAttribute('data-track-id', 'missing-id');
+
+  const handled = harness.app.removeTrackById('missing-id');
+  assert.equal(handled, false);
+  assert.equal(harness.app.removeTrackById(null), false);
+  assert.equal(rows(harness).length, 1);
+  assert.equal(row.classList.contains('is-failed'), false);
+});
+
+test('search: typing filters the visible rows only', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, [
+    '01 - Daft Punk - One More Time.mp3',
+    '02 - Beyonce - Halo.mp3',
+    '03 - Air - La Femme dArgent.mp3'
+  ]);
+  clickRow(harness, 1);
+  const audio = primaryAudio(harness);
+
+  typeSearch(harness, 'daft');
+
+  assert.deepEqual(visibleRowTitles(harness), ['One More Time']);
+  assert.equal(rows(harness).length, 3, 'the hidden rows stay in the DOM');
+  assert.equal(harness.app.state.tracks.length, 3, 'the library is untouched');
+  assert.equal(harness.app.state.tracks[1].id, tracks[1].id);
+  assert.equal(harness.app.state.currentIndex, 1, 'the current track is unchanged');
+  assert.equal(audio.paused, false, 'filtering never touches playback');
+  assert.equal(harness.byId('empty-state').hidden, true);
+
+  typeSearch(harness, 'beyonce');
+  assert.deepEqual(visibleRowTitles(harness), ['Halo']);
+});
+
+test('search: matching is case-insensitive over artist, title and file name', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['01 - Daft Punk - One More Time.mp3', '02 - Beyonce - Halo.mp3']);
+
+  typeSearch(harness, 'HALO');
+  assert.deepEqual(visibleRowTitles(harness), ['Halo']);
+
+  typeSearch(harness, '02');
+  assert.deepEqual(visibleRowTitles(harness), ['Halo']);
+});
+
+test('search: clearing the query shows every row again', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  typeSearch(harness, 'a');
+
+  typeSearch(harness, '');
+
+  assert.deepEqual(visibleRowTitles(harness), ['a', 'b']);
+  assert.equal(rows(harness).some((row) => row.classList.contains('is-filtered')), false);
+  assert.equal(harness.byId('status').textContent, '', 'the empty query clears the note');
+});
+
+test('search: a query that matches nothing hides every row and says so', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  typeSearch(harness, 'zzz');
+
+  assert.deepEqual(visibleRowTitles(harness), []);
+  assert.match(harness.byId('status').textContent, /No tracks match "zzz"/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.equal(harness.app.state.tracks.length, 2);
+});
+
+test('search: the filter is re-applied when the rows are rebuilt', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  typeSearch(harness, 'c');
+  assert.deepEqual(visibleRowTitles(harness), ['c']);
+
+  clickRow(harness, 0, '.remove-track'); // removes a; the list re-renders
+  assert.deepEqual(visibleRowTitles(harness), ['c']);
+
+  dragRow(harness, 1, 0, 'before'); // c is now the second row; move it up
+  assert.deepEqual(visibleRowTitles(harness), ['c']);
+  assert.equal(rows(harness).length, 2);
+});
+
+test('search: the transport ignores the filter (next/prev walk the library)', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  typeSearch(harness, 'a');
+  assert.deepEqual(visibleRowTitles(harness), ['a']);
+
+  clickRow(harness, 0); // play a
+  clickById(harness, 'next');
+
+  assert.equal(harness.app.state.currentIndex, 1, 'b is next even though it is hidden');
+  assert.equal(harness.byId('now-title').textContent, 'b');
+  assert.deepEqual(visibleRowTitles(harness), ['a']);
+});
+
+test('search: clicking a visible row still plays the right track', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  typeSearch(harness, 'c');
+
+  clickRow(harness, 2); // the only visible row
+
+  assert.equal(harness.app.state.currentIndex, 2);
+  assert.equal(primaryAudio(harness).src, harness.app.state.tracks[2].url);
+});
+
+test('export: the button downloads an extended .m3u with the original names', () => {
+  const harness = createSandbox({ blob: true });
+  importTracks(harness, ['01 - Daft Punk - One More Time.mp3', '02 - Beyonce - Halo.mp3']);
+  const downloads = captureDownloads(harness);
+
+  clickById(harness, 'export-m3u');
+
+  assert.equal(downloads.length, 1, 'one download link is created');
+  const link = downloads[0];
+  assert.match(link.getAttribute('download'), /^music-player-\d{8}-\d{4}\.m3u$/);
+  assert.match(link.getAttribute('href'), /^blob:/);
+  assert.equal(link.getAttribute('rel'), 'noopener');
+  assert.equal(link.parentNode, null, 'the link is removed again');
+
+  const exported = harness.app.exportM3U; // still exposed for the tests
+  assert.equal(typeof exported, 'function');
+  const url = harness.objectUrls[harness.objectUrls.length - 1];
+  const text = url.value.parts.join('');
+  assert.match(text, /^#EXTM3U\n/);
+  assert.match(text, /#EXTINF:-?\d+,Daft Punk - One More Time\n01 - Daft Punk - One More Time\.mp3/);
+  assert.match(text, /#EXTINF:-?\d+,Beyonce - Halo\n02 - Beyonce - Halo\.mp3/);
+  assert.equal(text.split('\n').filter((line) => line.endsWith('.mp3')).length, 2);
+  assert.match(harness.byId('status').textContent, /Exported 2 tracks/);
+});
+
+test('export: the download URL is revoked once the browser had it', () => {
+  const harness = createSandbox({ blob: true });
+  importTracks(harness, ['a.mp3']);
+  const url = harness.app.exportM3U();
+
+  assert.ok(url.url.startsWith('blob:'));
+  assert.deepEqual(harness.revoked, [], 'the URL stays alive while the download starts');
+  const ran = runTimers(harness);
+  assert.ok(ran >= 1);
+  assert.deepEqual(harness.revoked, [url.url], 'and is revoked afterwards');
+});
+
+test('export: an empty playlist explains itself instead of downloading', () => {
+  const harness = createSandbox({ blob: true });
+  const downloads = captureDownloads(harness);
+
+  clickById(harness, 'export-m3u');
+
+  assert.equal(downloads.length, 0);
+  assert.match(harness.byId('status').textContent, /nothing to export/i);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+  assert.equal(harness.objectUrls.length, 0);
+});
+
+test('export: without a Blob constructor a data URL is used (and never revoked)', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+  const objectUrlsBefore = harness.objectUrls.length;
+  const downloads = captureDownloads(harness);
+
+  clickById(harness, 'export-m3u');
+
+  assert.equal(downloads.length, 1);
+  assert.match(downloads[0].getAttribute('href'), /^data:audio\/x-mpegurl;charset=utf-8,/);
+  assert.match(decodeURIComponent(downloads[0].getAttribute('href')), /#EXTM3U/);
+  assert.equal(harness.objectUrls.length, objectUrlsBefore, 'no extra object URL is created');
+  assert.deepEqual(harness.revoked, []);
+});
+
+test('import: the button opens the hidden .m3u file picker', () => {
+  const harness = createSandbox();
+  const input = harness.byId('m3u-input');
+  let clicks = 0;
+  input.click = function click() {
+    clicks += 1;
+  };
+
+  clickById(harness, 'import-m3u');
+
+  assert.equal(clicks, 1, 'the picker is opened by #import-m3u');
+});
+
+test('import: names are matched case-insensitively and the playlist is replaced', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  const playlist = ['#EXTM3U', '#EXTINF:3,C - Gamma', 'C.MP3', '#EXTINF:1,A - Alpha', 'a.mp3'].join('\n');
+  selectM3U(harness, makeTextFile('mix.m3u', playlist));
+  await settle();
+
+  assert.deepEqual(rowTitles(harness), ['c', 'a'], 'matched tracks in file order');
+  assert.equal(harness.app.state.tracks.length, 2);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1]);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.match(harness.byId('status').textContent, /Imported 2 tracks/);
+});
+
+test('import: unmatched names are reported in #status', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+
+  const playlist = ['a.mp3', 'missing.mp3', 'also-missing.flac'].join('\n');
+  selectM3U(harness, makeTextFile('mix.m3u', playlist));
+  await settle();
+
+  const status = harness.byId('status').textContent;
+  assert.match(status, /Imported 1 track of 3/);
+  assert.match(status, /not in your library: missing\.mp3, also-missing\.flac/);
+  assert.deepEqual(rowTitles(harness), ['a']);
+});
+
+test('import: a long list of missing names is summarised', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  const playlist = ['a.mp3', 'x1.mp3', 'x2.mp3', 'x3.mp3', 'x4.mp3'].join('\n');
+  const result = harness.app.importM3U(playlist);
+  await settle();
+
+  assert.equal(result.matched.length, 1);
+  assert.equal(result.unmatched.length, 4);
+  assert.match(harness.byId('status').textContent, /x1\.mp3, x2\.mp3, x3\.mp3 and 1 more/);
+});
+
+test('import: a repeated name maps to the next distinct copy', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['same.mp3', 'same.mp3', 'other.mp3']);
+
+  const result = harness.app.importM3U('same.mp3\nsame.mp3\nsame.mp3\n');
+  await settle();
+
+  assert.equal(result.matched.length, 2, 'each library track is used at most once');
+  assert.deepEqual(Array.from(result.unmatched), ['same.mp3']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.name), ['same.mp3', 'same.mp3']);
+  const ids = Array.from(harness.app.state.tracks, (track) => track.id);
+  assert.notEqual(ids[0], ids[1], 'two distinct library tracks');
+});
+
+test('import: a playlist that matches nothing empties the library and says so', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  selectM3U(harness, makeTextFile('mix.m3u', 'nope.mp3\n'));
+  await settle();
+
+  assert.equal(harness.app.state.tracks.length, 0);
+  assert.equal(rows(harness).length, 0);
+  assert.equal(harness.byId('empty-state').hidden, false);
+  assert.match(harness.byId('status').textContent, /No tracks from that playlist are in your library/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+});
+
+test('import: a playlist without entries is reported and changes nothing', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  selectM3U(harness, makeTextFile('empty.m3u', '#EXTM3U\n'));
+  await settle();
+
+  assert.deepEqual(rowTitles(harness), ['a']);
+  assert.match(harness.byId('status').textContent, /no tracks in it/i);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+});
+
+test('import: a cancelled picker is a silent no-op', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+
+  const input = selectM3U(harness, null);
+  selectM3U(harness, null);
+  await settle();
+
+  assert.deepEqual(rowTitles(harness), ['a']);
+  assert.equal(input.value, '', 'the input is reset for the next pick');
+});
+
+test('import: an unreadable playlist is reported and the library is untouched', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+  const broken = makeFile('broken.m3u', 'audio/x-mpegurl');
+  broken.text = () => Promise.reject(new Error('read failed'));
+
+  selectM3U(harness, broken);
+  await settle();
+
+  assert.deepEqual(rowTitles(harness), ['a']);
+  assert.match(harness.byId('status').textContent, /could not be read/);
+  assert.equal(harness.byId('status').classList.contains('is-error'), true);
+});
+
+test('import: dropped tracks lose their object URLs while kept ones survive', async () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  const liveUrls = Array.from(tracks, (track) => track.url);
+  const keptUrl = liveUrls[2];
+
+  harness.app.importM3U('c.mp3\n');
+  await settle();
+
+  assert.deepEqual(harness.revoked.slice().sort(), [liveUrls[0], liveUrls[1]].sort());
+  assert.ok(harness.revoked.indexOf(keptUrl) < 0);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.title), ['c']);
+});
+
+test('import: playback continues when the current track survives the replacement', async () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickRow(harness, 1); // play b
+  const audio = primaryAudio(harness);
+  const url = audio.src;
+
+  harness.app.importM3U('b.mp3\na.mp3\n');
+  await settle();
+
+  assert.equal(harness.app.state.tracks[0].id, tracks[1].id, 'b is now first');
+  assert.equal(harness.app.state.currentIndex, 0);
+  assert.equal(audio.src, url);
+  assert.equal(audio.paused, false, 'playback was not interrupted');
+  assert.equal(rows(harness)[0].classList.contains('is-current'), true);
+});
+
+test('import: playback stops when the current track is not in the new playlist', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+
+  harness.app.importM3U('b.mp3\n');
+  await settle();
+
+  assert.equal(audio.paused, true);
+  assert.equal(audio.srcRemoved, true, 'the revoked media was released');
+  assert.equal(harness.app.state.currentIndex, -1);
+  assert.equal(harness.byId('now-title').textContent, 'Nothing playing');
+  assert.equal(harness.byId('play-pause').getAttribute('aria-pressed'), 'false');
+});
+
+test('import: the replaced playlist is persisted and survives a reload', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(harness, [
+    makeFile('a.mp3', 'audio/mpeg'),
+    makeFile('b.mp3', 'audio/mpeg'),
+    makeFile('c.mp3', 'audio/mpeg')
+  ]);
+  await settle();
+
+  harness.app.importM3U('c.mp3\na.mp3\n');
+  await settle();
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+  assert.deepEqual(rowTitles(next), ['c', 'a']);
+});
+
+test('import: an exported playlist imports back in the same order (round-trip)', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB, blob: true });
+  await tick();
+  const names = ['01 - Daft Punk - One More Time.mp3', '02 - Beyonce - Halo.mp3', '03 - Air - La Femme dArgent.mp3'];
+  selectFiles(harness, names.map((name) => makeFile(name, 'audio/mpeg')));
+  await settle();
+
+  const exported = harness.app.exportM3U();
+  const text = exported.text;
+  assert.match(text, /^#EXTM3U/);
+
+  const second = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+  assert.deepEqual(rowTitles(second), ['One More Time', 'Halo', 'La Femme dArgent']);
+
+  selectM3U(second, makeTextFile('round-trip.m3u', text));
+  await settle();
+
+  assert.deepEqual(Array.from(second.app.state.tracks, (track) => track.name), names);
+  assert.equal(second.byId('status').classList.contains('is-error'), false);
+});
+
+test('js/app.js implements editing, search and .m3u with the pure helpers', () => {
+  assert.match(appSource, /core\.moveTrack\(/, 'reordering uses moveTrack');
+  assert.match(appSource, /core\.filterTracks\(/, 'search uses filterTracks');
+  assert.match(appSource, /core\.serializeM3U\(/, 'export uses serializeM3U');
+  assert.match(appSource, /core\.parseM3U\(/, 'import uses parseM3U');
+  assert.match(appSource, /byId\('search'\)/);
+  assert.match(appSource, /byId\('export-m3u'\)/);
+  assert.match(appSource, /byId\('import-m3u'\)/);
+  assert.match(appSource, /byId\('m3u-input'\)/);
+  assert.match(appSource, /className = 'row-action remove-track'/, 'rows carry a remove action');
+  assert.match(appSource, /setAttribute\('draggable', 'true'\)/, 'rows are draggable');
+  assert.match(appSource, /function removeTrackById\(/, 'removal goes through one function');
+  assert.match(appSource, /scheduleLibrarySave\(\)/, 'edits are persisted');
+  assert.ok(!/\.innerHTML\s*=/.test(appSource));
 });

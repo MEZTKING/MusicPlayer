@@ -19,7 +19,9 @@
  *     mutation), the best-effort storage meter and clear-site-data
  *   - embedded cover art (ID3v2 APIC / MP4 covr via PlayerCore) and the
  *     AnalyserNode visualizer
- * Later tasks add .m3u, the queue panel UI, sorting, reordering/removing and the
+ *   - playlist editing: drag reordering, per-row removal, the search filter and
+ *     .m3u import/export
+ * Later tasks add the queue panel UI, sortable columns/density and the
  * crossfade.
  */
 (function () {
@@ -93,6 +95,15 @@
   var SHUFFLE_ON = 'Shuffle on.';
   var SHUFFLE_OFF = 'Shuffle off.';
 
+  /** MIME type of an exported .m3u playlist (the de-facto one). */
+  var M3U_MIME = 'audio/x-mpegurl';
+
+  /** How long the export download URL is kept alive before it is revoked. */
+  var EXPORT_REVOKE_DELAY_MS = 1000;
+
+  /** How many missing file names #status shows before it counts the rest. */
+  var M3U_UNMATCHED_PREVIEW = 3;
+
   /** ArrowLeft/ArrowRight jump this many seconds (see mapKeyToAction). */
   var SEEK_STEP_SECONDS = 5;
 
@@ -134,11 +145,17 @@
     shuffledOrder: [],
     /** Play queue (track ids, head = next up) and history (ids, newest first). */
     upNext: [],
-    history: []
+    history: [],
+    /**
+     * The #search box. Filtering is visual only: `tracks` and `currentIndex`
+     * are never touched, so transport, shuffle and playback keep using the
+     * whole library (see applySearchFilter).
+     */
+    search: ''
   };
 
   var refs = {}; // cached elements, filled in by init()
-  var rowByTrackId = {}; // track id -> {row, titleEl, artistEl, durationEl}
+  var rowByTrackId = {}; // track id -> {row, titleEl, artistEl, durationEl, removeEl}
   var probeQueue = []; // tracks waiting for a duration probe
   var probesRunning = 0;
   /** True when a probe learned a duration that is not in the stored copy yet. */
@@ -147,6 +164,8 @@
   var coverQueue = [];
   var coverScansRunning = 0;
   var dragDepth = 0;
+  /** {trackId, fromIndex} while one playlist row is being dragged, else null. */
+  var rowDrag = null;
 
   /**
    * The single primary audio element. Created lazily on the first play request
@@ -672,16 +691,19 @@
   }
 
   /**
-   * buildTrackRow(track, index) -> {row, titleEl, artistEl, durationEl}
+   * buildTrackRow(track, index) -> {row, titleEl, artistEl, durationEl, removeEl}
    * Built with createElement + textContent (never innerHTML) so file names
-   * cannot inject markup. Later tasks hook clicks, .play-next and .remove-track
-   * onto this row.
+   * cannot inject markup. The row is draggable (see initPlaylistEditing) and
+   * carries its own .remove-track action; the .play-next button is added by the
+   * play-queue task.
    */
   function buildTrackRow(track, index) {
     var row = document.createElement('li');
     row.className = 'track-row';
     row.setAttribute('data-track-id', track.id);
     row.setAttribute('data-index', String(index));
+    row.setAttribute('draggable', 'true');
+    row.draggable = true;
     row.title = track.name || displayTitle(track);
 
     var indexEl = document.createElement('span');
@@ -706,15 +728,29 @@
     durationEl.className = 'track-duration';
     durationEl.textContent = durationLabel(track.duration);
 
+    var actionsEl = document.createElement('span');
+    actionsEl.className = 'track-actions';
+
+    var removeEl = document.createElement('button');
+    removeEl.className = 'row-action remove-track';
+    removeEl.setAttribute('type', 'button');
+    removeEl.setAttribute('data-track-id', track.id);
+    removeEl.setAttribute('aria-label', 'Remove ' + displayTitle(track));
+    removeEl.title = 'Remove from playlist';
+    removeEl.textContent = '\u00d7';
+    actionsEl.appendChild(removeEl);
+
     row.appendChild(indexEl);
     row.appendChild(textEl);
     row.appendChild(durationEl);
+    row.appendChild(actionsEl);
 
     return {
       row: row,
       titleEl: titleEl,
       artistEl: artistEl,
-      durationEl: durationEl
+      durationEl: durationEl,
+      removeEl: removeEl
     };
   }
 
@@ -751,11 +787,821 @@
     replaceChildren(refs.playlist, nodes);
     updateEmptyState();
     updateActiveRow();
+    // Search is a visual filter only: the rebuilt rows have to honour whatever
+    // is in #search right now.
+    applySearchFilter();
   }
 
   function updateEmptyState() {
     if (refs.emptyState) {
       refs.emptyState.hidden = state.tracks.length > 0;
+    }
+  }
+
+  /* --- Playlist editing: drag reordering and removal --------------------- */
+
+  /** True when `value` is a whole number inside [0, length). */
+  function isTrackIndex(value, length) {
+    return typeof value === 'number' && isFinite(value) && Math.trunc(value) === value &&
+      value >= 0 && value < length;
+  }
+
+  /**
+   * moveTrackTo(fromIndex, beforeIndex) — move one track so it lands before the
+   * position `beforeIndex` (0..length; `length` means "at the end").
+   *
+   * The library order is the persisted order, so a move renumbers `order` for
+   * every track, keeps the shuffle permutation valid and schedules a save.
+   * Returns true when the order actually changed.
+   */
+  function moveTrackTo(fromIndex, beforeIndex) {
+    var length = state.tracks.length;
+    if (!isTrackIndex(fromIndex, length)) {
+      return false; // nothing to move (or a stale row)
+    }
+    var before = numberOr(beforeIndex, length);
+    if (before < 0) {
+      before = 0;
+    } else if (before > length) {
+      before = length;
+    }
+    // core.moveTrack() takes the final index *after* the element was removed.
+    var target = fromIndex < before ? before - 1 : before;
+    if (target === fromIndex) {
+      return false;
+    }
+
+    var track = state.tracks[fromIndex];
+    state.tracks = core.moveTrack(state.tracks, fromIndex, target);
+    renumberOrders();
+    rebuildShuffledOrder(); // the permutation is positional, so it must follow
+    renderPlaylist();
+    scheduleLibrarySave();
+    setStatus('Moved "' + displayTitle(track) + '" to position ' + (target + 1) + '.');
+    return true;
+  }
+
+  /** The .track-row an event target belongs to, or null. */
+  function rowFromTarget(target) {
+    if (!target || typeof target.closest !== 'function') {
+      return null;
+    }
+    return target.closest('.track-row');
+  }
+
+  /**
+   * dropBeforeIndex(event, row) — where the pointer sits relative to `row`:
+   * the row's own index (above its midpoint) or index + 1 (below it). Without
+   * geometry (older browsers, tests) the tracked row is used as "before it".
+   */
+  function dropBeforeIndex(event, row) {
+    var index = numberOr(row ? row.getAttribute('data-index') : -1, -1);
+    if (index < 0) {
+      return state.tracks.length;
+    }
+    var rect = null;
+    if (row && typeof row.getBoundingClientRect === 'function') {
+      try {
+        rect = row.getBoundingClientRect();
+      } catch (error) {
+        rect = null; // no layout information available
+      }
+    }
+    var height = rect ? numberOr(rect.height, 0) : 0;
+    if (!(height > 0)) {
+      return index;
+    }
+    var middle = numberOr(rect.top, 0) + height / 2;
+    var pointerY = numberOr(event ? event.clientY : middle, middle);
+    return pointerY > middle ? index + 1 : index;
+  }
+
+  /** Where a drop event on the list would insert: a row midpoint, else the end. */
+  function dropPositionFor(event) {
+    var row = rowFromTarget(event ? event.target : null);
+    return row ? dropBeforeIndex(event, row) : state.tracks.length;
+  }
+
+  /** Paint the drop indicator on exactly one row (or nowhere). */
+  function setDropTargetRow(row) {
+    if (!refs.playlist || typeof refs.playlist.querySelectorAll !== 'function') {
+      return;
+    }
+    var nodes = refs.playlist.querySelectorAll('.track-row');
+    for (var i = 0; i < nodes.length; i += 1) {
+      toggleClass(nodes[i], 'is-drop-target', !!row && nodes[i] === row);
+    }
+  }
+
+  function endRowDrag() {
+    if (rowDrag && rowByTrackId[rowDrag.trackId]) {
+      toggleClass(rowByTrackId[rowDrag.trackId].row, 'is-dragging', false);
+    }
+    rowDrag = null;
+    setDropTargetRow(null);
+  }
+
+  function onRowDragStart(event) {
+    var row = rowFromTarget(event ? event.target : null);
+    if (!row) {
+      return;
+    }
+    var id = row.getAttribute('data-track-id');
+    var index = indexOfTrackId(id);
+    if (index < 0) {
+      index = numberOr(row.getAttribute('data-index'), -1);
+    }
+    if (!isTrackIndex(index, state.tracks.length)) {
+      return;
+    }
+    rowDrag = { trackId: state.tracks[index].id, fromIndex: index };
+    toggleClass(row, 'is-dragging', true);
+    setDropTargetRow(null);
+    if (event && event.dataTransfer) {
+      try {
+        event.dataTransfer.effectAllowed = 'move';
+        // Some browsers need some data to start a drag at all.
+        event.dataTransfer.setData('text/plain', String(index));
+      } catch (error) {
+        /* read-only in some engines: the drag still works */
+      }
+    }
+    if (event && typeof event.stopPropagation === 'function') {
+      event.stopPropagation(); // never let the OS-file drop handlers see it
+    }
+  }
+
+  function onRowDragOver(event) {
+    if (!rowDrag) {
+      return; // an OS file drag: the import handlers own those
+    }
+    // Without preventDefault the drop is refused and the browser may navigate.
+    if (event && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+    if (event && event.dataTransfer) {
+      try {
+        event.dataTransfer.dropEffect = 'move';
+      } catch (error) {
+        /* read-only */
+      }
+    }
+    setDropTargetRow(rowFromTarget(event ? event.target : null));
+  }
+
+  function onRowDragLeave(event) {
+    if (!rowDrag) {
+      return;
+    }
+    var row = rowFromTarget(event ? event.target : null);
+    if (row && row.classList && row.classList.contains('is-drop-target')) {
+      toggleClass(row, 'is-drop-target', false);
+    }
+  }
+
+  function onRowDrop(event) {
+    if (!rowDrag) {
+      return;
+    }
+    if (event && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+    var fromIndex = rowDrag.fromIndex;
+    var trackId = rowDrag.trackId;
+    var before = dropPositionFor(event);
+    endRowDrag();
+
+    // The row ids are authoritative: the list may have been re-rendered since
+    // the drag started, so the stored position is re-derived.
+    var currentIndex = indexOfTrackId(trackId);
+    if (currentIndex < 0) {
+      return;
+    }
+    if (currentIndex !== fromIndex) {
+      fromIndex = currentIndex;
+    }
+    moveTrackTo(fromIndex, before);
+  }
+
+  function onRowDragEnd() {
+    endRowDrag();
+  }
+
+  /**
+   * detachCurrentTrack() — stop the transport and clear the player bar. Used
+   * when the track that is playing leaves the library (removed, replaced by an
+   * imported .m3u), so nothing keeps a revoked object URL alive.
+   */
+  function detachCurrentTrack() {
+    activeTrackId = null;
+    state.currentIndex = -1;
+    state.isSeeking = false;
+    releaseAudioSource();
+    updateNowPlaying(null);
+    updatePlayStateUi();
+    resetSeekUi(null);
+  }
+
+  /** Drop a removed track from the play queue and the history. */
+  function pruneTrackFromQueue(trackId) {
+    var id = trackId ? String(trackId) : '';
+    if (!id) {
+      return false;
+    }
+    var changed = false;
+    if (state.upNext.indexOf(id) >= 0) {
+      state.upNext = state.upNext.filter(function (entry) {
+        return entry !== id;
+      });
+      changed = true;
+    }
+    if (state.history.indexOf(id) >= 0) {
+      state.history = state.history.filter(function (entry) {
+        return entry !== id;
+      });
+      changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * deleteStoredTrack(trackId) — delete one record from IndexedDB. The library
+   * save rewrites the whole store anyway, but a targeted delete makes the
+   * removal stick on its own (and frees the bytes immediately). Best effort:
+   * it never rejects, never blocks playback and reports failures in #status.
+   */
+  function deleteStoredTrack(trackId) {
+    var id = trackId ? String(trackId) : '';
+    if (!id) {
+      return Promise.resolve(false);
+    }
+    var generation = libraryGeneration;
+
+    function fail(error) {
+      reportLibraryFailure(error, 'That track could not be removed from storage.');
+      return false;
+    }
+
+    return libraryReady().then(function () {
+      if (generation !== libraryGeneration) {
+        return false; // clear-site-data won: the record is already gone
+      }
+      return openLibraryDb().then(function (db) {
+        if (!db) {
+          return false; // no IndexedDB: the in-memory library is all there is
+        }
+        if (generation !== libraryGeneration) {
+          return false;
+        }
+        return new Promise(function (resolve) {
+          var settled = false;
+          function finish(ok, error) {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            resolve(ok || fail(error));
+          }
+
+          var tx = null;
+          try {
+            tx = db.transaction(core.DB_STORE, 'readwrite');
+          } catch (error) {
+            finish(false, error);
+            return;
+          }
+          tx.oncomplete = function () {
+            finish(true);
+          };
+          tx.onerror = function (event) {
+            finish(false, storageEventError(event) || tx.error);
+          };
+          tx.onabort = function (event) {
+            finish(false, storageEventError(event) || tx.error);
+          };
+
+          try {
+            tx.objectStore(core.DB_STORE).delete(id);
+          } catch (error) {
+            finish(false, error);
+            try {
+              tx.abort();
+            } catch (abortError) {
+              /* the request already failed */
+            }
+          }
+        });
+      }, function () {
+        return false;
+      });
+    }, function () {
+      return false;
+    });
+  }
+
+  /**
+   * removeTrackById(trackId) — take one track out of the library: stop the
+   * transport when it is the track that is playing, revoke its object URLs,
+   * drop it from the queue/history, delete the stored record, renumber `order`,
+   * rebuild the shuffle permutation, re-render and save. Returns true when a
+   * track was removed.
+   */
+  function removeTrackById(trackId) {
+    var id = trackId && typeof trackId === 'object' ? trackId.id : trackId;
+    var index = indexOfTrackId(id);
+    if (index < 0) {
+      return false;
+    }
+
+    var track = state.tracks[index];
+    var title = displayTitle(track);
+    var wasCurrent = track.id === activeTrackId;
+
+    if (wasCurrent) {
+      // Release the media before its object URL is revoked.
+      detachCurrentTrack();
+    }
+
+    state.tracks.splice(index, 1);
+    releaseTrackUrls(track);
+    pruneTrackFromQueue(track.id);
+    failedTrackIds[track.id] = false;
+
+    renumberOrders();
+    rebuildShuffledOrder();
+    renderPlaylist();
+    scheduleLibrarySave();
+    deleteStoredTrack(track.id);
+    refreshStorageMeter();
+
+    setStatus(
+      'Removed "' + title + '".' + (state.tracks.length === 0 ? ' The playlist is empty.' : ''),
+      false
+    );
+    return true;
+  }
+
+  /**
+   * replaceLibrary(nextTracks) — swap the whole library for `nextTracks` (used
+   * by .m3u import, which replaces the playlist with the matched tracks). Tracks
+   * that are dropped lose their object URLs and are pruned from the queue and
+   * history; playback stops when the current track is not in the new list.
+   */
+  function replaceLibrary(nextTracks) {
+    var list = Array.isArray(nextTracks) ? nextTracks.slice() : [];
+    var keep = {};
+    var index;
+    for (index = 0; index < list.length; index += 1) {
+      keep[list[index].id] = true;
+    }
+
+    var dropped = [];
+    for (index = 0; index < state.tracks.length; index += 1) {
+      var track = state.tracks[index];
+      if (!keep[track.id]) {
+        dropped.push(track);
+      }
+    }
+
+    var activeKept = activeTrackId !== null && keep[activeTrackId] === true;
+    if (activeTrackId !== null && !activeKept) {
+      detachCurrentTrack(); // before the URLs are revoked
+    }
+
+    for (index = 0; index < dropped.length; index += 1) {
+      releaseTrackUrls(dropped[index]);
+      pruneTrackFromQueue(dropped[index].id);
+      failedTrackIds[dropped[index].id] = false;
+    }
+
+    state.tracks = list;
+    renumberOrders();
+    rebuildShuffledOrder();
+    renderPlaylist();
+    scheduleLibrarySave();
+    refreshStorageMeter();
+    return { tracks: list.length, dropped: dropped.length };
+  }
+
+  /* --- Search filter (visual only) --------------------------------------- */
+
+  /** True while #status is showing our own "no tracks match" note. */
+  var searchStatusShown = false;
+
+  /**
+   * applySearchFilter() — hide the rows that do not match core.filterTracks().
+   * Nothing else changes: the library, the current index, the queue and the
+   * transport all keep working on the full list. Returns the visible count.
+   */
+  function applySearchFilter() {
+    var query = typeof state.search === 'string' ? state.search : '';
+    var filtering = query.trim() !== '';
+    var matched = core.filterTracks(state.tracks, query);
+
+    var visible = {};
+    var index;
+    for (index = 0; index < matched.length; index += 1) {
+      visible[matched[index].id] = true;
+    }
+
+    var shown = 0;
+    if (refs.playlist && typeof refs.playlist.querySelectorAll === 'function') {
+      var nodes = refs.playlist.querySelectorAll('.track-row');
+      for (index = 0; index < nodes.length; index += 1) {
+        var hidden = filtering && !visible[nodes[index].getAttribute('data-track-id')];
+        toggleClass(nodes[index], 'is-filtered', hidden);
+        if (!hidden) {
+          shown += 1;
+        }
+      }
+    } else {
+      shown = matched.length;
+    }
+    return shown;
+  }
+
+  /**
+   * setSearchQuery(query) — remember the search (session only) and re-apply it.
+   * A query that matches nothing is reported; the note is removed again as soon
+   * as the query matches something or the box is cleared.
+   */
+  function setSearchQuery(query) {
+    var hadQuery = typeof state.search === 'string' && state.search.trim() !== '';
+    state.search = typeof query === 'string' ? query : '';
+    var shown = applySearchFilter();
+    var trimmed = state.search.trim();
+
+    if (!trimmed) {
+      if (hadQuery || searchStatusShown) {
+        searchStatusShown = false;
+        setStatus('');
+      }
+      return shown;
+    }
+
+    if (shown === 0 && state.tracks.length > 0) {
+      searchStatusShown = true;
+      setStatus('No tracks match "' + trimmed + '".', false);
+    } else if (searchStatusShown) {
+      searchStatusShown = false;
+      setStatus(''); // the previous "no match" note is stale now
+    }
+    return shown;
+  }
+
+  function onSearchInput(event) {
+    var input = event && event.target ? event.target : refs.search;
+    setSearchQuery(input ? input.value : '');
+    return false;
+  }
+
+  function initSearch() {
+    if (!refs.search) {
+      return;
+    }
+    if (refs.search.value) {
+      state.search = refs.search.value;
+    }
+    refs.search.addEventListener('input', onSearchInput);
+    refs.search.addEventListener('search', onSearchInput); // the native clear (x)
+    applySearchFilter();
+  }
+
+  /* --- .m3u export ------------------------------------------------------- */
+
+  /** 'music-player-YYYYMMDD-HHMM.m3u' (a plain ASCII name for every browser). */
+  function exportFileName(now) {
+    var date = now instanceof Date ? now : new Date();
+    function padTwo(value) {
+      return value < 10 ? '0' + value : String(value);
+    }
+    return 'music-player-' + date.getFullYear() + padTwo(date.getMonth() + 1) + padTwo(date.getDate()) +
+      '-' + padTwo(date.getHours()) + padTwo(date.getMinutes()) + '.m3u';
+  }
+
+  /** A Blob for the playlist text, or null when Blob is unavailable. */
+  function playlistBlob(text) {
+    if (typeof Blob !== 'function') {
+      return null;
+    }
+    try {
+      return new Blob([text], { type: M3U_MIME });
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /**
+   * downloadUrlFor(text) — blob: URL when possible, data: URL as the fallback
+   * (a browser without a Blob constructor can still export).
+   */
+  function downloadUrlFor(text) {
+    var blob = playlistBlob(text);
+    if (blob) {
+      var url = createObjectUrl(blob);
+      if (url) {
+        return { url: url, blob: blob, temporary: true };
+      }
+    }
+    return { url: 'data:' + M3U_MIME + ';charset=utf-8,' + encodeURIComponent(text), blob: null, temporary: false };
+  }
+
+  /** Revoke a download URL once the browser has had a moment to read it. */
+  function scheduleObjectUrlRevoke(url) {
+    var revoke = function () {
+      revokeObjectUrl(url);
+    };
+    if (typeof setTimeout !== 'function') {
+      revoke();
+      return;
+    }
+    try {
+      setTimeout(revoke, EXPORT_REVOKE_DELAY_MS);
+    } catch (error) {
+      revoke(); // no timers: still never leak the URL
+    }
+  }
+
+  /** Hand `url` to the browser as a download named `name`. */
+  function triggerDownload(url, name) {
+    var link = document.createElement('a');
+    link.className = 'visually-hidden';
+    link.setAttribute('href', url);
+    link.setAttribute('download', name);
+    link.setAttribute('rel', 'noopener');
+    link.href = url;
+    link.download = name;
+
+    var parent = document.body || document.documentElement;
+    if (parent && typeof parent.appendChild === 'function') {
+      parent.appendChild(link);
+    }
+    try {
+      link.click();
+    } catch (error) {
+      /* the link is still in the document for a manual save */
+    }
+    if (parent && typeof parent.removeChild === 'function') {
+      try {
+        parent.removeChild(link);
+      } catch (error) {
+        /* already detached */
+      }
+    }
+    return link;
+  }
+
+  /**
+   * exportM3U() — write the current playlist as an extended .m3u (#EXTM3U +
+   * one #EXTINF per track followed by its original file name) and start the
+   * download. Returns {fileName, text, url} (or null when there is nothing to
+   * export).
+   */
+  function exportM3U() {
+    if (!state.tracks.length) {
+      setStatus('There is nothing to export yet.', true);
+      return null;
+    }
+
+    var text = core.serializeM3U(state.tracks);
+    var fileName = exportFileName();
+    var download = downloadUrlFor(text);
+    if (!download.url) {
+      setStatus('The playlist could not be exported.', true);
+      return null;
+    }
+
+    triggerDownload(download.url, fileName);
+    if (download.temporary) {
+      scheduleObjectUrlRevoke(download.url);
+    }
+    setStatus('Exported ' + countLabel(state.tracks.length, 'track') + ' to ' + fileName + '.');
+    return { fileName: fileName, text: text, url: download.url, blob: download.blob };
+  }
+
+  /* --- .m3u import ------------------------------------------------------- */
+
+  /** Lower-cased name used to match a playlist entry against the library. */
+  function playlistMatchKey(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+  }
+
+  /**
+   * matchPlaylistEntries(entries) — pair parsed .m3u entries with library
+   * tracks by file name, case-insensitively, in file order. Each track is used
+   * at most once (a library track cannot appear twice under one id), so a
+   * repeated name falls through to the next copy or is reported as unmatched.
+   */
+  function matchPlaylistEntries(entries) {
+    var byName = {};
+    var index;
+    for (index = 0; index < state.tracks.length; index += 1) {
+      var track = state.tracks[index];
+      var key = playlistMatchKey(track.name);
+      if (!key) {
+        continue;
+      }
+      if (!byName[key]) {
+        byName[key] = [];
+      }
+      byName[key].push(track);
+    }
+
+    var matched = [];
+    var unmatched = [];
+    for (index = 0; index < entries.length; index += 1) {
+      var entry = entries[index] || {};
+      var name = entry.name || entry.path || '';
+      var bucket = byName[playlistMatchKey(entry.name || entry.path)];
+      if (!bucket || !bucket.length) {
+        unmatched.push(name);
+        continue;
+      }
+      matched.push(bucket.shift());
+    }
+    return { matched: matched, unmatched: unmatched };
+  }
+
+  /** #status copy for an import: how many matched, and which names did not. */
+  function reportM3UImport(entryCount, matchedCount, unmatched) {
+    var preview = unmatched.slice(0, M3U_UNMATCHED_PREVIEW).join(', ');
+    if (unmatched.length > M3U_UNMATCHED_PREVIEW) {
+      preview += ' and ' + (unmatched.length - M3U_UNMATCHED_PREVIEW) + ' more';
+    }
+
+    if (matchedCount === 0) {
+      setStatus(
+        'No tracks from that playlist are in your library' +
+          (unmatched.length ? ' (' + preview + ')' : '') + '.',
+        true
+      );
+      return;
+    }
+
+    var message = 'Imported ' + countLabel(matchedCount, 'track');
+    if (matchedCount !== entryCount) {
+      message += ' of ' + entryCount;
+    }
+    if (unmatched.length) {
+      message += ' \u00b7 not in your library: ' + preview;
+    }
+    setStatus(message, false);
+  }
+
+  /**
+   * importM3U(text) — parse an .m3u playlist, match its file names against the
+   * library and *replace* the playlist with the matched tracks in file order.
+   * Unmatched names are reported in #status. Returns
+   * {entries, matched, unmatched} (arrays of tracks / names).
+   */
+  function importM3U(text) {
+    var entries = core.parseM3U(text);
+    if (!entries.length) {
+      setStatus('That playlist has no tracks in it.', true);
+      return { entries: 0, matched: [], unmatched: [] };
+    }
+
+    var result = matchPlaylistEntries(entries);
+    replaceLibrary(result.matched);
+    reportM3UImport(entries.length, result.matched.length, result.unmatched);
+    return { entries: entries.length, matched: result.matched, unmatched: result.unmatched };
+  }
+
+  /** readPlaylistText(file) — the file's text, or null. Never rejects. */
+  function readPlaylistText(file) {
+    if (!file) {
+      return Promise.resolve(null);
+    }
+    if (typeof file.text === 'function') {
+      try {
+        var pending = file.text();
+        if (pending && typeof pending.then === 'function') {
+          return pending.then(function (text) {
+            return typeof text === 'string' ? text : null;
+          }, function () {
+            return null;
+          });
+        }
+      } catch (error) {
+        /* fall through to FileReader */
+      }
+    }
+    if (typeof FileReader !== 'function') {
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      var reader = null;
+      try {
+        reader = new FileReader();
+      } catch (error) {
+        resolve(null);
+        return;
+      }
+      reader.onload = function () {
+        resolve(typeof reader.result === 'string' ? reader.result : null);
+      };
+      reader.onerror = function () {
+        resolve(null);
+      };
+      try {
+        reader.readAsText(file);
+      } catch (error) {
+        resolve(null);
+      }
+    });
+  }
+
+  /** importM3UFile(file) — read then import; a read failure is reported. */
+  function importM3UFile(file) {
+    return readPlaylistText(file).then(function (text) {
+      if (typeof text !== 'string') {
+        setStatus('That playlist could not be read.', true);
+        return null;
+      }
+      return importM3U(text);
+    }, function () {
+      setStatus('That playlist could not be read.', true);
+      return null;
+    });
+  }
+
+  /** #import-m3u: open the hidden .m3u picker. */
+  function openM3UPicker() {
+    if (!refs.m3uInput || typeof refs.m3uInput.click !== 'function') {
+      setStatus('This browser cannot open a file picker.', true);
+      return false;
+    }
+    try {
+      refs.m3uInput.value = '';
+    } catch (error) {
+      /* some browsers refuse; harmless */
+    }
+    refs.m3uInput.click();
+    return true;
+  }
+
+  function onM3UInputChange(event) {
+    var input = event && event.target ? event.target : refs.m3uInput;
+    var file = input && input.files && input.files.length ? input.files[0] : null;
+    // Reset the input so picking the same playlist again fires another change.
+    if (input) {
+      try {
+        input.value = '';
+      } catch (error) {
+        /* some browsers refuse; harmless */
+      }
+    }
+    if (!file) {
+      return null; // cancelled picker
+    }
+    return importM3UFile(file);
+  }
+
+  function initM3U() {
+    if (refs.exportM3u) {
+      refs.exportM3u.addEventListener('click', function () {
+        exportM3U();
+      });
+    }
+    if (refs.importM3u) {
+      refs.importM3u.addEventListener('click', function () {
+        openM3UPicker();
+      });
+    }
+    if (refs.m3uInput) {
+      refs.m3uInput.addEventListener('change', onM3UInputChange);
+    }
+  }
+
+  /* --- Playlist editing wiring ------------------------------------------ */
+
+  /**
+   * The remove action lives on the list (delegation) like row selection, so a
+   * re-render never leaves a stale listener behind. The playback handler runs
+   * first and already ignores .remove-track clicks.
+   */
+  function onPlaylistActionClick(event) {
+    var target = event ? event.target : null;
+    if (!target || typeof target.closest !== 'function') {
+      return false;
+    }
+    var action = target.closest('.remove-track');
+    if (!action) {
+      return false;
+    }
+    var row = rowFromTarget(action);
+    var id = (row && row.getAttribute('data-track-id')) || action.getAttribute('data-track-id');
+    return removeTrackById(id);
+  }
+
+  function initPlaylistEditing() {
+    if (refs.playlist) {
+      refs.playlist.addEventListener('click', onPlaylistActionClick);
+      refs.playlist.addEventListener('dragstart', onRowDragStart);
+      refs.playlist.addEventListener('dragover', onRowDragOver);
+      refs.playlist.addEventListener('dragleave', onRowDragLeave);
+      refs.playlist.addEventListener('drop', onRowDrop);
+      refs.playlist.addEventListener('dragend', onRowDragEnd);
     }
   }
 
@@ -3665,6 +4511,10 @@
     // Header actions
     refs.clear = byId('clear');
     refs.clearSiteData = byId('clear-site-data');
+    refs.search = byId('search');
+    refs.exportM3u = byId('export-m3u');
+    refs.importM3u = byId('import-m3u');
+    refs.m3uInput = byId('m3u-input');
     // Player bar
     refs.nowTitle = byId('now-title');
     refs.nowArtist = byId('now-artist');
@@ -3752,6 +4602,20 @@
    *     second context.
    *   - The bars are drawn on requestAnimationFrame while audio plays and as a
    *     flat idle baseline when it does not (syncVisualizer()).
+   *
+   * Playlist editing hooks (T11):
+   *   - state.tracks is the library and its array order is the persisted order;
+   *     moveTrackTo(from, before) and removeTrackById(id) are the only mutators
+   *     besides importFiles/clearLibrary/replaceLibrary. Each of them renumbers
+   *     `order`, rebuilds the shuffle permutation, re-renders and schedules a
+   *     library save.
+   *   - Rows are draggable and carry a .remove-track action; both are handled by
+   *     delegated listeners on #playlist (initPlaylistEditing).
+   *   - #search is a *visual* filter (state.search + applySearchFilter), never a
+   *     mutation of state.tracks.
+   *   - exportM3U() serialises the playlist (core.serializeM3U) and downloads
+   *     it; importM3U(text) parses it (core.parseM3U) and REPLACES the playlist
+   *     with the tracks whose file names match the library, case-insensitively.
    */
   var appApi = {
     state: state,
@@ -3827,6 +4691,22 @@
     refreshStorageMeter: refreshStorageMeter,
     formatBytes: formatBytes,
     sumTrackBytes: sumTrackBytes,
+    // playlist editing: reorder, remove, search and .m3u
+    moveTrackTo: moveTrackTo,
+    removeTrackById: removeTrackById,
+    deleteStoredTrack: deleteStoredTrack,
+    replaceLibrary: replaceLibrary,
+    pruneTrackFromQueue: pruneTrackFromQueue,
+    detachCurrentTrack: detachCurrentTrack,
+    setSearchQuery: setSearchQuery,
+    applySearchFilter: applySearchFilter,
+    exportM3U: exportM3U,
+    importM3U: importM3U,
+    importM3UFile: importM3UFile,
+    readPlaylistText: readPlaylistText,
+    openM3UPicker: openM3UPicker,
+    exportFileName: exportFileName,
+    matchPlaylistEntries: matchPlaylistEntries,
     // media session
     initMediaSession: initMediaSession,
     updateMediaSessionMetadata: updateMediaSessionMetadata,
@@ -3874,6 +4754,9 @@
     initMediaSession();
     initImport();
     initLibrary(); // storage meter + #clear / #clear-site-data
+    initPlaylistEditing(); // drag reordering + .remove-track
+    initSearch(); // #search (visual filter only)
+    initM3U(); // #export-m3u / #import-m3u
     renderPlaylist();
     if (typeof window !== 'undefined') {
       window.MusicPlayerApp = appApi;

@@ -171,3 +171,31 @@ test('js/player-core.js is a UMD helper usable as a Node module', () => {
   assert.equal(core.DB_VERSION, 1);
   assert.deepEqual(core.REPEAT_MODES, ['off', 'all', 'one']);
 });
+
+test('#search, #export-m3u, #import-m3u and the hidden .m3u picker are wired in the shell', () => {
+  const search = (html.match(/<input[^>]*\sid="search"[^>]*>/i) || [])[0];
+  assert.ok(search, '#search should be an <input>');
+  assert.match(search, /type="search"/);
+  assert.match(search, /aria-label="Search playlist"/, 'the search box needs an accessible name');
+
+  assert.match(html, /<button[^>]*id="export-m3u"[^>]*>/, '#export-m3u should be a button');
+  assert.match(html, /<button[^>]*id="import-m3u"[^>]*>/, '#import-m3u should be a button');
+
+  const picker = (html.match(/<input[^>]*\sid="m3u-input"[^>]*>/i) || [])[0];
+  assert.ok(picker, 'a hidden .m3u file input should exist for the importer');
+  assert.match(picker, /type="file"/);
+  assert.match(picker, /accept="[^"]*\.m3u/, 'the picker only offers .m3u files');
+});
+
+test('the stylesheet carries the playlist-editing hooks (filter, drag, row actions)', () => {
+  // Filtered rows must actually disappear, and .track-row's display: grid would
+  // otherwise beat the [hidden] UA rule.
+  assert.match(css, /\.track-row\.is-filtered\s*\{[^}]*display:\s*none/,
+    '.is-filtered rows must be hidden');
+  assert.match(css, /\.track-row\[draggable="true"\][^{]*\{[^}]*cursor:\s*grab/,
+    'draggable rows should look draggable');
+  assert.match(css, /\.track-row\.is-dragging\s*\{/, 'the dragged row needs a visual state');
+  assert.match(css, /\.row-action\s*\{/, 'row actions (remove, later play-next) are styled');
+  assert.match(css, /\.remove-track:hover\s*\{[^}]*color:\s*var\(--danger\)/,
+    'the remove action should read as destructive');
+});
