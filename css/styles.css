@@ -840,6 +840,10 @@ html.is-dragging-files .playlist-scroll {
   background: var(--surface-2);
   display: grid;
   place-items: center;
+  /* A sleeve left slightly askew on the shelf; the disc turns with it. */
+  transform: rotate(-2deg);
+  /* Room for the crescent of disc that pokes out past the sleeve. */
+  margin-right: 12px;
   /* The disc slides out past the right edge, so the sleeve no longer clips. */
 }
 
@@ -851,10 +855,10 @@ html.is-dragging-files .playlist-scroll {
   position: absolute;
   z-index: 0;
   top: 50%;
-  right: -10px;
-  width: 52px;
-  height: 52px;
-  margin-top: -26px;
+  right: -14px;
+  width: 56px;
+  height: 56px;
+  margin-top: -28px;
   /* Round is allowed here and nowhere else: this is the vinyl disc. */
   border-radius: 50%;
   background:
@@ -889,12 +893,17 @@ html.is-dragging-files .playlist-scroll {
   }
 }
 
-/* The sleeve's note glyph, shown until a track brings real art. */
+/* The sleeve's face with its note glyph, shown until a track brings real art.
+   It is opaque paper with its own hairline edge, so the disc only ever shows
+   as the crescent past the sleeve and never through an artless cover. */
 .cover-frame::after {
   content: "\266A";
   position: absolute;
-  inset: 0;
+  inset: -1px;
   z-index: 1;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
   display: grid;
   place-items: center;
   font-family: var(--font-display);
@@ -1246,13 +1255,14 @@ html.is-dragging-files .playlist-scroll {
   .cover-frame {
     width: 48px;
     height: 48px;
+    margin-right: 10px;
   }
 
   .cover-frame::before {
-    right: -8px;
-    width: 40px;
-    height: 40px;
-    margin-top: -20px;
+    right: -11px;
+    width: 44px;
+    height: 44px;
+    margin-top: -22px;
   }
 
   .cover-frame::after {
