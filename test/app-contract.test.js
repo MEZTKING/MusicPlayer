@@ -5921,3 +5921,449 @@ test('js/app.js implements editing, search and .m3u with the pure helpers', () =
   assert.match(appSource, /scheduleLibrarySave\(\)/, 'edits are persisted');
   assert.ok(!/\.innerHTML\s*=/.test(appSource));
 });
+
+/* =========================================================================
+ * Sortable columns and compact density (T13)
+ * ====================================================================== */
+
+/** The paint state of one column header. */
+function sortHeader(harness, id) {
+  const el = harness.byId(id);
+  return {
+    active: el.classList.contains('is-active'),
+    direction: el.getAttribute('data-direction'),
+    pressed: el.getAttribute('aria-pressed'),
+    ariaSort: el.getAttribute('aria-sort')
+  };
+}
+
+/** The plain-object copy of state.sort (crosses the vm realm boundary). */
+function sortState(harness) {
+  return { key: harness.app.state.sort.key, direction: harness.app.state.sort.direction };
+}
+
+test('sort: the playlist starts in its own order with no header active', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['c.mp3', 'a.mp3', 'b.mp3']);
+
+  assert.deepEqual(sortState(harness), { key: null, direction: 'none' });
+  assert.equal(harness.app.isSortActive(), false);
+  assert.deepEqual(rowTitles(harness), ['c', 'a', 'b'], 'import order, no sort');
+
+  for (const id of ['sort-title', 'sort-artist', 'sort-duration']) {
+    const header = sortHeader(harness, id);
+    assert.equal(header.active, false, `${id} starts inactive`);
+    assert.equal(header.direction, null, `${id} has no direction arrow`);
+    assert.equal(header.pressed, 'false');
+    assert.equal(header.ariaSort, 'none');
+  }
+});
+
+test('sort: a header cycles ascending, descending and back to the original order', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  const status = harness.byId('status');
+
+  clickById(harness, 'sort-title');
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c']);
+  assert.deepEqual(sortState(harness), { key: 'title', direction: 'asc' });
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2]);
+  assert.deepEqual(
+    rows(harness).map((row) => row.querySelector('.track-index').textContent),
+    ['1', '2', '3'],
+    'the row indices follow the new order'
+  );
+  assert.equal(harness.byId('playlist').children.length, 3, 'sorting never drops rows');
+  const ascending = sortHeader(harness, 'sort-title');
+  assert.equal(ascending.active, true);
+  assert.equal(ascending.direction, 'asc');
+  assert.equal(ascending.pressed, 'true');
+  assert.equal(ascending.ariaSort, 'ascending');
+  assert.match(status.textContent, /Sorted by title \(ascending\)/);
+  assert.equal(status.classList.contains('is-error'), false);
+
+  clickById(harness, 'sort-title');
+
+  assert.deepEqual(rowTitles(harness), ['c', 'b', 'a']);
+  assert.deepEqual(sortState(harness), { key: 'title', direction: 'desc' });
+  const descending = sortHeader(harness, 'sort-title');
+  assert.equal(descending.direction, 'desc');
+  assert.equal(descending.ariaSort, 'descending');
+  assert.match(status.textContent, /Sorted by title \(descending\)/);
+
+  clickById(harness, 'sort-title');
+
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a'], 'the third click restores the import order');
+  assert.deepEqual(sortState(harness), { key: null, direction: 'none' });
+  assert.equal(harness.app.state.sortBaseline, null);
+  const cleared = sortHeader(harness, 'sort-title');
+  assert.equal(cleared.active, false);
+  assert.equal(cleared.direction, null);
+  assert.equal(cleared.pressed, 'false');
+  assert.equal(cleared.ariaSort, 'none');
+  assert.match(status.textContent, /Sort cleared/);
+
+  clickById(harness, 'sort-title');
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c'], 'a new cycle starts at ascending again');
+});
+
+test('sort: switching columns restarts at ascending and keeps the original order', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['b.mp3', 'a.mp3', 'c.mp3']);
+  tracks[0].artist = 'Zed';
+  tracks[1].artist = 'Amy';
+  tracks[2].artist = 'Bob';
+  harness.app.renderPlaylist();
+
+  clickById(harness, 'sort-title');
+  clickById(harness, 'sort-title'); // title desc
+  clickById(harness, 'sort-artist'); // a new column always starts ascending
+
+  assert.deepEqual(sortState(harness), { key: 'artist', direction: 'asc' });
+  assert.deepEqual(rowTitles(harness), ['a', 'c', 'b'], 'Amy, Bob, Zed');
+  assert.equal(sortHeader(harness, 'sort-title').active, false, 'only one column is active');
+  assert.equal(sortHeader(harness, 'sort-artist').active, true);
+
+  clickById(harness, 'sort-artist'); // artist desc
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+
+  clickById(harness, 'sort-artist'); // none -> the manual order captured at the first click
+  assert.deepEqual(rowTitles(harness), ['b', 'a', 'c']);
+  assert.equal(harness.app.isSortActive(), false);
+});
+
+test('sort: the duration column orders by the probed length', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  tracks[0].duration = 30;
+  tracks[1].duration = 10;
+  tracks[2].duration = 20;
+  harness.app.renderPlaylist();
+
+  clickById(harness, 'sort-duration');
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+  assert.deepEqual(rowDurations(harness), ['0:10', '0:20', '0:30']);
+
+  clickById(harness, 'sort-duration');
+  assert.deepEqual(rowTitles(harness), ['a', 'c', 'b']);
+
+  clickById(harness, 'sort-duration');
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c']);
+});
+
+test('sort: a duration that is not known yet counts as zero', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['a.mp3', 'b.mp3']);
+  tracks[0].duration = 20;
+  tracks[1].duration = 0; // still probing
+  harness.app.renderPlaylist();
+
+  clickById(harness, 'sort-duration');
+
+  assert.deepEqual(rowTitles(harness), ['b', 'a']);
+  assert.deepEqual(rowDurations(harness), ['--:--', '0:20']);
+});
+
+test('sort: setSort ignores unknown keys and directions', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'a.mp3']);
+
+  harness.app.setSort('album', 'asc');
+  assert.deepEqual(sortState(harness), { key: null, direction: 'none' });
+  assert.deepEqual(rowTitles(harness), ['b', 'a']);
+
+  harness.app.setSort('title', 'sideways');
+  assert.deepEqual(sortState(harness), { key: null, direction: 'none' });
+  assert.deepEqual(rowTitles(harness), ['b', 'a']);
+
+  harness.app.setSort('title', 'asc');
+  assert.deepEqual(rowTitles(harness), ['a', 'b']);
+
+  harness.app.setSort('title', 'none');
+  assert.deepEqual(rowTitles(harness), ['b', 'a'], 'none restores the captured order');
+});
+
+test('sort: the sorted order is persisted and comes back after a reload', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(harness, [
+    makeFile('b.mp3', 'audio/mpeg'),
+    makeFile('c.mp3', 'audio/mpeg'),
+    makeFile('a.mp3', 'audio/mpeg')
+  ]);
+  await tick();
+
+  clickById(harness, 'sort-title');
+  await settle();
+
+  const byOrder = idb.dump().slice().sort((left, right) => left.order - right.order);
+  assert.deepEqual(Array.from(byOrder, (record) => record.name), ['a.mp3', 'b.mp3', 'c.mp3']);
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+
+  assert.deepEqual(rowTitles(next), ['a', 'b', 'c'], 'the saved order is the sorted order');
+  assert.deepEqual(Array.from(next.app.state.tracks, (track) => track.order), [0, 1, 2]);
+  // The order persists through each track's `order`; the header state is session-only.
+  assert.deepEqual(sortState(next), { key: null, direction: 'none' });
+  assert.equal(next.byId('sort-title').classList.contains('is-active'), false);
+});
+
+test('sort: an active shuffle order stays a valid permutation after sorting', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['d.mp3', 'c.mp3', 'b.mp3', 'a.mp3']);
+  harness.app.setShuffle(true, { silent: true });
+
+  clickById(harness, 'sort-title');
+
+  assert.equal(harness.app.state.shuffle, true);
+  assert.ok(isPermutationOfPositions(harness.app.state.shuffledOrder, 4));
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c', 'd']);
+});
+
+test('sort: the search filter is re-applied to the sorted rows', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['delta.mp3', 'alpha.mp3', 'charlie.mp3']);
+  typeSearch(harness, 'ha'); // alpha, charlie
+
+  assert.deepEqual(visibleRowTitles(harness), ['alpha', 'charlie']);
+
+  clickById(harness, 'sort-title');
+  clickById(harness, 'sort-title'); // descending
+
+  assert.deepEqual(visibleRowTitles(harness), ['charlie', 'alpha']);
+  assert.equal(rows(harness).length, 3, 'filtering stays visual');
+  assert.deepEqual(rowTitles(harness), ['delta', 'charlie', 'alpha']);
+  assert.equal(rows(harness)[0].classList.contains('is-filtered'), true);
+});
+
+test('sort: a manual drag clears the column sort and keeps the dropped order', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title'); // a, b, c
+
+  dragRow(harness, 0, 2, 'after'); // a moves to the end
+
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+  assert.equal(harness.app.isSortActive(), false, 'the manual move wins over the sort');
+  assert.equal(harness.app.state.sortBaseline, null);
+  assert.equal(sortHeader(harness, 'sort-title').active, false);
+  assert.match(harness.byId('status').textContent, /Sorting cleared/);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2]);
+});
+
+test('sort: removing a row keeps the sort (and the baseline) in step', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title'); // a, b, c
+
+  clickRow(harness, 1, '.remove-track'); // b leaves
+
+  assert.deepEqual(rowTitles(harness), ['a', 'c']);
+  assert.equal(harness.app.isSortActive(), true);
+
+  clickById(harness, 'sort-title'); // desc
+  assert.deepEqual(rowTitles(harness), ['c', 'a']);
+
+  clickById(harness, 'sort-title'); // none -> the import order without b
+  assert.deepEqual(rowTitles(harness), ['c', 'a']);
+});
+
+test('sort: removing the last row drops the sort entirely', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3']);
+  clickById(harness, 'sort-title');
+
+  clickRow(harness, 0, '.remove-track');
+
+  assert.equal(harness.app.isSortActive(), false);
+  assert.equal(harness.app.state.sortBaseline, null);
+  assert.equal(sortHeader(harness, 'sort-title').active, false);
+});
+
+test('sort: play-next from a sorted row queues the right track', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title'); // rows: a, b, c
+
+  clickPlayNext(harness, 0); // the row now showing "a"
+
+  assert.deepEqual(Array.from(harness.app.state.upNext), [tracks[2].id]);
+  assert.equal(primaryAudio(harness), null, 'queueing still never starts playback');
+  assert.equal(harness.app.state.currentIndex, -1, 'nothing became current');
+});
+
+test('sort: the playing track keeps its highlight and index after sorting', () => {
+  const harness = createSandbox();
+  const tracks = importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  clickRow(harness, 0); // play b
+  assert.equal(harness.app.state.currentIndex, 0);
+
+  clickById(harness, 'sort-title'); // a, b, c
+
+  assert.equal(harness.app.state.currentIndex, 1);
+  assert.equal(harness.app.state.tracks[1].id, tracks[0].id);
+  assert.equal(rows(harness)[1].classList.contains('is-current'), true);
+  assert.equal(rows(harness)[0].classList.contains('is-current'), false);
+  assert.equal(harness.byId('now-title').textContent, 'b');
+  assert.equal(primaryAudio(harness).src, tracks[0].url, 'the same media stays loaded');
+});
+
+test('sort: a new import is folded into the active sort', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'd.mp3']);
+  clickById(harness, 'sort-title'); // b, d
+
+  importTracks(harness, ['a.mp3', 'c.mp3']);
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c', 'd']);
+  assert.equal(harness.app.isSortActive(), true);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2, 3]);
+
+  clickById(harness, 'sort-title'); // desc
+  clickById(harness, 'sort-title'); // none -> the manual order (imports appended)
+
+  assert.deepEqual(rowTitles(harness), ['b', 'd', 'a', 'c']);
+});
+
+test('sort: a duration probe re-sorts the duration column when the batch drains', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3', 'c.mp3']);
+  clickById(harness, 'sort-duration');
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c'], 'all unknown: stable');
+
+  const probes = harness.audios.filter((audio) => audio.preload === 'metadata');
+  assert.equal(probes.length, 3, 'one probe per track');
+  probes[0].duration = 30; // a
+  probes[1].duration = 10; // b
+  probes[2].duration = 20; // c
+
+  probes[0].emit('loadedmetadata');
+  assert.deepEqual(rowTitles(harness), ['a', 'b', 'c'], 'no re-sort until the batch drains');
+
+  probes[1].emit('loadedmetadata');
+  probes[2].emit('loadedmetadata');
+
+  assert.deepEqual(rowTitles(harness), ['b', 'c', 'a']);
+  assert.deepEqual(rowDurations(harness), ['0:10', '0:20', '0:30']);
+  assert.equal(harness.app.isSortActive(), true);
+});
+
+test('sort: probes only re-sort the duration column', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title'); // a, b
+
+  const probes = harness.audios.filter((audio) => audio.preload === 'metadata');
+  probes[0].duration = 1; // b
+  probes[0].emit('loadedmetadata');
+  probes[1].duration = 100; // a
+  probes[1].emit('loadedmetadata');
+
+  assert.deepEqual(rowTitles(harness), ['a', 'b'], 'the title sort is untouched');
+  assert.equal(harness.app.isSortActive(), true);
+});
+
+test('sort: clearing the playlist drops the sort, the density choice stays', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title');
+  harness.app.setCompact(true, { silent: true });
+
+  clickById(harness, 'clear');
+
+  assert.equal(harness.app.isSortActive(), false);
+  assert.equal(harness.app.state.sortBaseline, null);
+  assert.equal(sortHeader(harness, 'sort-title').active, false);
+  assert.equal(
+    harness.byId('playlist').classList.contains('compact'),
+    true,
+    'density is a display choice and survives an empty library'
+  );
+});
+
+test('sort: importing an .m3u clears the sort so the file order wins', async () => {
+  const harness = createSandbox();
+  importTracks(harness, ['b.mp3', 'c.mp3', 'a.mp3']);
+  clickById(harness, 'sort-title'); // a, b, c
+
+  selectM3U(harness, makeTextFile('list.m3u', ['#EXTM3U', 'c.mp3', 'a.mp3', 'b.mp3'].join('\n')));
+  await settle();
+
+  assert.deepEqual(rowTitles(harness), ['c', 'a', 'b']);
+  assert.equal(harness.app.isSortActive(), false);
+  assert.equal(sortHeader(harness, 'sort-title').active, false);
+});
+
+test('density: #density-toggle compacts the list and is never persisted', () => {
+  const harness = createSandbox();
+  importTracks(harness, ['a.mp3', 'b.mp3']);
+  const toggle = harness.byId('density-toggle');
+  const list = harness.byId('playlist');
+
+  assert.equal(harness.app.state.compact, false);
+  assert.equal(list.classList.contains('compact'), false);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+
+  clickById(harness, 'density-toggle');
+
+  assert.equal(harness.app.state.compact, true);
+  assert.equal(list.classList.contains('compact'), true);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(toggle.classList.contains('is-active'), true);
+  assert.match(harness.byId('status').textContent, /Compact list density on/);
+  assert.equal(harness.storage.data.has(core.SETTINGS_KEY), false, 'toggling writes no settings');
+
+  // The class lives on the list element, so a rebuild of the rows keeps it.
+  harness.app.renderPlaylist();
+  importTracks(harness, ['c.mp3']);
+  assert.equal(list.classList.contains('compact'), true);
+
+  // Even once other controls write the settings, density is not part of them.
+  setSlider(harness, 'volume', 0.5);
+  const settings = JSON.parse(harness.storage.data.get(core.SETTINGS_KEY));
+  assert.ok(!('compact' in settings), 'compact density is session-only');
+  assert.ok(!JSON.stringify(settings).includes('compact'));
+
+  clickById(harness, 'density-toggle');
+
+  assert.equal(harness.app.state.compact, false);
+  assert.equal(list.classList.contains('compact'), false);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(toggle.classList.contains('is-active'), false);
+  assert.match(harness.byId('status').textContent, /Comfortable list density/);
+});
+
+test('density: a fresh page starts comfortable again (no stored preference)', async () => {
+  const first = createSandbox();
+  clickById(first, 'density-toggle');
+  assert.equal(first.app.state.compact, true);
+
+  const next = createSandbox({ settings: { volume: 0.4, muted: false, shuffle: false, repeatMode: 'off' } });
+  assert.equal(next.app.state.compact, false);
+  assert.equal(next.byId('playlist').classList.contains('compact'), false);
+  assert.equal(next.byId('density-toggle').getAttribute('aria-pressed'), 'false');
+});
+
+test('js/app.js sorts with the pure helper and keeps the density class on #playlist', () => {
+  assert.match(appSource, /core\.sortTracks\(/, 'sorting uses sortTracks');
+  assert.match(appSource, /SORT_DIRECTION_CYCLE\s*=\s*\['asc',\s*'desc',\s*'none'\]/,
+    'the headers cycle asc -> desc -> none');
+  for (const id of ['sort-title', 'sort-artist', 'sort-duration', 'density-toggle']) {
+    assert.ok(appSource.includes(`'${id}'`), `app.js should wire #${id}`);
+  }
+  assert.match(appSource, /toggleClass\(refs\.playlist,\s*'compact'/, '.compact goes on #playlist');
+  assert.match(appSource, /state\.sortBaseline/, 'the pre-sort order is remembered');
+
+  // The persisted settings stay volume/muted/shuffle/repeat only.
+  const settingsBlock = appSource.slice(
+    appSource.indexOf('function currentSettings'),
+    appSource.indexOf('function readStoredSettings')
+  );
+  assert.ok(settingsBlock.length > 0);
+  assert.ok(!/compact/.test(settingsBlock), 'density is not part of the saved settings');
+  assert.deepEqual(Object.keys(core.parseSettings('{}')).sort(),
+    ['muted', 'repeatMode', 'shuffle', 'volume']);
+});

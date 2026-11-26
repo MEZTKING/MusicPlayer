@@ -23,7 +23,9 @@
  *     .m3u import/export
  *   - the play queue panel: play-next on every row, the "up next" list and the
  *     history list, both rendered from the in-memory queue state
- * Later tasks add sortable columns/density and the crossfade.
+ *   - the sortable column headers (three-state asc -> desc -> none over the
+ *     persisted track order) and the session-only compact list density
+ * Later tasks add the crossfade.
  */
 (function () {
   'use strict';
@@ -121,6 +123,32 @@
    */
   var LIBRARY_FALLBACK_QUOTA_BYTES = 1024 * 1024 * 1024; // < 1 GB
 
+  /**
+   * The sortable columns of the playlist toolbar, in markup order. The buttons
+   * in index.html also carry data-sort-key, but the id -> key mapping keeps the
+   * wiring correct even where that attribute is missing (test DOMs).
+   */
+  var SORT_BUTTONS = [
+    { id: 'sort-title', key: 'title' },
+    { id: 'sort-artist', key: 'artist' },
+    { id: 'sort-duration', key: 'duration' }
+  ];
+
+  /** Three-state column header cycle: ascending -> descending -> no sort. */
+  var SORT_DIRECTION_CYCLE = ['asc', 'desc', 'none'];
+
+  /** #status copy uses these names for the sortable columns. */
+  var SORT_LABELS = {
+    title: 'title',
+    artist: 'artist',
+    duration: 'duration',
+    order: 'playlist order'
+  };
+
+  var SORT_CLEARED = 'Sort cleared; back to your original order.';
+  var DENSITY_ON = 'Compact list density on.';
+  var DENSITY_OFF = 'Comfortable list density.';
+
   /* --- State ------------------------------------------------------------ */
 
   /**
@@ -155,7 +183,25 @@
      * are never touched, so transport, shuffle and playback keep using the
      * whole library (see applySearchFilter).
      */
-    search: ''
+    search: '',
+    /**
+     * The column sort: {key: 'title'|'artist'|'duration'|null, direction:
+     * 'asc'|'desc'|'none'}. 'none' is the default and means "the playlist
+     * order" — i.e. whatever order is persisted through each track's `order`.
+     * The sort itself is session state; the resulting order is what persists.
+     */
+    sort: { key: null, direction: 'none' },
+    /**
+     * The manual (pre-sort) order as track ids, captured when a sort starts so
+     * the third click of the header cycle can restore it. null when no sort is
+     * active.
+     */
+    sortBaseline: null,
+    /**
+     * Compact list density: a session-only display preference. It is applied as
+     * `.compact` on #playlist and deliberately never persisted.
+     */
+    compact: false
   };
 
   var refs = {}; // cached elements, filled in by init()
@@ -373,7 +419,11 @@
 
     if (stats.added > 0) {
       renumberOrders();
-      // The library changed: keep the shuffle order a valid permutation.
+      // A new import while a column is sorted folds the new tracks into the
+      // visible order; the shuffle permutation then follows the new positions.
+      if (refreshSortAfterImport()) {
+        renumberOrders();
+      }
       rebuildShuffledOrder();
       renderPlaylist();
       // Persist asynchronously — the write must never block the import.
@@ -433,6 +483,10 @@
     if (probesRunning === 0 && probeQueue.length === 0 && durationsChanged) {
       durationsChanged = false;
       scheduleLibrarySave();
+    }
+    // Only a duration sort can go stale when a probe learns a length.
+    if (probesRunning === 0 && probeQueue.length === 0) {
+      refreshSortAfterProbes();
     }
   }
 
@@ -849,12 +903,21 @@
     }
 
     var track = state.tracks[fromIndex];
+    var sortCleared = isSortActive();
     state.tracks = core.moveTrack(state.tracks, fromIndex, target);
+    // A manual move is a manual order: an applied column sort no longer holds
+    // (the rows stay exactly where the user dropped them).
+    if (sortCleared) {
+      clearSort();
+    }
     renumberOrders();
     rebuildShuffledOrder(); // the permutation is positional, so it must follow
     renderPlaylist();
     scheduleLibrarySave();
-    setStatus('Moved "' + displayTitle(track) + '" to position ' + (target + 1) + '.');
+    setStatus(
+      'Moved "' + displayTitle(track) + '" to position ' + (target + 1) + '.' +
+        (sortCleared ? ' Sorting cleared.' : '')
+    );
     return true;
   }
 
@@ -1147,6 +1210,14 @@
     pruneTrackFromQueue(track.id);
     failedTrackIds[track.id] = false;
 
+    // Removing a row cannot unsort the rest, so an active sort stays — unless
+    // that was the last track, in which case there is no order left to keep.
+    if (state.tracks.length === 0) {
+      clearSort();
+    } else {
+      syncSortBaseline();
+    }
+
     renumberOrders();
     rebuildShuffledOrder();
     renderPlaylist();
@@ -1195,6 +1266,9 @@
     }
 
     state.tracks = list;
+    // The imported .m3u order is the new playlist order, so any column sort is
+    // dropped rather than re-applied.
+    clearSort();
     renumberOrders();
     rebuildShuffledOrder();
     renderPlaylist();
@@ -1285,6 +1359,355 @@
     refs.search.addEventListener('input', onSearchInput);
     refs.search.addEventListener('search', onSearchInput); // the native clear (x)
     applySearchFilter();
+  }
+
+  /* --- Sortable columns (session sort over the persisted order) ---------- */
+
+  /**
+   * The array order of `tracks` is the persisted playlist order: sorting
+   * reorders the array, renumbers every `order` value and saves the library, so
+   * the sorted view survives a reload even though the sort *state* itself is
+   * session-only. The third click of a header ("none") restores the manual
+   * order captured when the sort started (state.sortBaseline).
+   */
+
+  /** The track ids of a list, in order — for "did the visible order change?". */
+  function trackIdsOf(tracks) {
+    var ids = [];
+    for (var i = 0; i < tracks.length; i += 1) {
+      ids.push(tracks[i].id);
+    }
+    return ids;
+  }
+
+  function orderChanged(before, after) {
+    if (before.length !== after.length) {
+      return true;
+    }
+    for (var i = 0; i < before.length; i += 1) {
+      if (before[i] !== after[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True while one of the columns is the active sort. */
+  function isSortActive() {
+    return state.sort.direction !== 'none' && !!state.sort.key;
+  }
+
+  function sortLabel(key) {
+    return SORT_LABELS[key] || String(key || '');
+  }
+
+  function sortStatusMessage() {
+    if (!isSortActive()) {
+      return state.tracks.length ? SORT_CLEARED : 'Sort cleared.';
+    }
+    return 'Sorted by ' + sortLabel(state.sort.key) +
+      (state.sort.direction === 'desc' ? ' (descending).' : ' (ascending).');
+  }
+
+  /** Remember the order the list is in before the first sort of a cycle. */
+  function captureSortBaseline() {
+    state.sortBaseline = trackIdsOf(state.tracks);
+  }
+
+  /**
+   * Keep the baseline in step with the library while a sort is active: ids that
+   * left are dropped and tracks that arrived are appended (they were imported
+   * at the end of the manual order).
+   */
+  function syncSortBaseline() {
+    var baseline = Array.isArray(state.sortBaseline) ? state.sortBaseline : null;
+    if (!baseline) {
+      return;
+    }
+
+    var present = {};
+    var index;
+    for (index = 0; index < state.tracks.length; index += 1) {
+      present[state.tracks[index].id] = true;
+    }
+
+    var kept = [];
+    var known = {};
+    for (index = 0; index < baseline.length; index += 1) {
+      var id = baseline[index];
+      if (present[id] && !known[id]) {
+        kept.push(id);
+        known[id] = true;
+      }
+    }
+    for (index = 0; index < state.tracks.length; index += 1) {
+      var trackId = state.tracks[index].id;
+      if (!known[trackId]) {
+        kept.push(trackId);
+        known[trackId] = true;
+      }
+    }
+    state.sortBaseline = kept;
+  }
+
+  /** Put the tracks back into the captured manual order (stable for the rest). */
+  function restoreSortBaseline() {
+    var baseline = Array.isArray(state.sortBaseline) ? state.sortBaseline : null;
+    state.sortBaseline = null;
+    if (!baseline || !baseline.length) {
+      return;
+    }
+
+    var rank = {};
+    var index;
+    for (index = 0; index < baseline.length; index += 1) {
+      if (!Object.prototype.hasOwnProperty.call(rank, baseline[index])) {
+        rank[baseline[index]] = index;
+      }
+    }
+
+    var decorated = state.tracks.map(function (track, position) {
+      var known = Object.prototype.hasOwnProperty.call(rank, track.id);
+      return {
+        track: track,
+        position: position,
+        rank: known ? rank[track.id] : baseline.length + position
+      };
+    });
+    decorated.sort(function (a, b) {
+      if (a.rank !== b.rank) {
+        return a.rank - b.rank;
+      }
+      return a.position - b.position; // stable, engine independent
+    });
+    state.tracks = decorated.map(function (entry) {
+      return entry.track;
+    });
+  }
+
+  /**
+   * applySortOrder() — the mechanical part of a sort, driven by state.sort:
+   * sort (or restore) the array, renumber `order`, keep the shuffle permutation
+   * valid, repaint and persist only when the visible order really changed.
+   */
+  function applySortOrder(options) {
+    var before = trackIdsOf(state.tracks);
+    if (isSortActive()) {
+      syncSortBaseline();
+      state.tracks = core.sortTracks(state.tracks, state.sort.key, state.sort.direction);
+    } else {
+      restoreSortBaseline();
+    }
+
+    renumberOrders();
+    rebuildShuffledOrder(); // the permutation is positional, so it must follow
+    renderPlaylist(); // re-renders the rows and re-applies the search filter
+    syncSortUi();
+
+    if (orderChanged(before, trackIdsOf(state.tracks))) {
+      scheduleLibrarySave(); // the persisted `order` values just changed
+    }
+    if (!options || options.silent !== true) {
+      setStatus(sortStatusMessage(), false);
+    }
+    return state.sort;
+  }
+
+  /**
+   * setSort(key, direction, options) — apply (or clear) a column sort.
+   * direction 'none' or an unknown key restores the manual order. Passing
+   * {silent: true} keeps #status untouched (the queued/probe refreshes do).
+   */
+  function setSort(key, direction, options) {
+    var nextKey = core.SORT_KEYS.indexOf(key) >= 0 ? key : null;
+    var nextDirection = core.SORT_DIRECTIONS.indexOf(direction) >= 0 ? direction : 'none';
+    if (!nextKey || nextDirection === 'none') {
+      nextKey = null;
+      nextDirection = 'none';
+    }
+
+    // Only the first sort of a cycle captures the manual order: switching
+    // columns or directions keeps the same baseline, so 'none' always returns
+    // to where the list was before sorting started.
+    if (nextDirection !== 'none' && !isSortActive()) {
+      captureSortBaseline();
+    }
+
+    state.sort = { key: nextKey, direction: nextDirection };
+    return applySortOrder(options);
+  }
+
+  /** The next direction of the three-state header cycle. */
+  function nextSortDirection(key) {
+    if (!isSortActive() || state.sort.key !== key) {
+      return SORT_DIRECTION_CYCLE[0]; // asc
+    }
+    if (state.sort.direction === 'asc') {
+      return 'desc';
+    }
+    return 'none';
+  }
+
+  /** One click of a column header: asc -> desc -> none -> asc ... */
+  function cycleSort(key, options) {
+    return setSort(key, nextSortDirection(key), options);
+  }
+
+  /** The sort buttons, in markup order, with the key each one drives. */
+  function sortButtonEntries() {
+    var entries = [];
+    for (var i = 0; i < SORT_BUTTONS.length; i += 1) {
+      var spec = SORT_BUTTONS[i];
+      var el = byId(spec.id);
+      if (!el) {
+        continue;
+      }
+      var attributeKey = typeof el.getAttribute === 'function' ? el.getAttribute('data-sort-key') : null;
+      entries.push({
+        key: core.SORT_KEYS.indexOf(attributeKey) >= 0 ? attributeKey : spec.key,
+        el: el
+      });
+    }
+    return entries;
+  }
+
+  /**
+   * Paint the headers: .is-active + data-direction (the CSS arrow) on the
+   * applied column, aria-pressed for the toggle state and aria-sort for
+   * assistive tech. Titles describe what the next click does.
+   */
+  function syncSortUi() {
+    var entries = refs.sortButtons || [];
+    for (var i = 0; i < entries.length; i += 1) {
+      var el = entries[i].el;
+      var label = sortLabel(entries[i].key);
+      var active = isSortActive() && state.sort.key === entries[i].key;
+      if (!el) {
+        continue;
+      }
+
+      toggleClass(el, 'is-active', active);
+      if (active) {
+        var ascending = state.sort.direction !== 'desc';
+        el.setAttribute('data-direction', ascending ? 'asc' : 'desc');
+        el.setAttribute('aria-pressed', 'true');
+        el.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+        el.setAttribute('aria-label', 'Sort by ' + label + ', ' + (ascending ? 'ascending' : 'descending'));
+        el.title = ascending
+          ? 'Sorted by ' + label + ' ascending; click for descending'
+          : 'Sorted by ' + label + ' descending; click to clear the sort';
+      } else {
+        if (typeof el.removeAttribute === 'function') {
+          el.removeAttribute('data-direction');
+        }
+        el.setAttribute('aria-pressed', 'false');
+        el.setAttribute('aria-sort', 'none');
+        el.setAttribute('aria-label', 'Sort by ' + label);
+        el.title = 'Sort by ' + label;
+      }
+    }
+  }
+
+  function initSort() {
+    var entries = refs.sortButtons || [];
+    for (var i = 0; i < entries.length; i += 1) {
+      (function (entry) {
+        if (!entry.el) {
+          return;
+        }
+        entry.el.addEventListener('click', function () {
+          cycleSort(entry.key);
+        });
+      })(entries[i]);
+    }
+    syncSortUi();
+  }
+
+  /**
+   * clearSort() — drop an applied column sort without restoring the baseline.
+   * Used when something else takes over the order (a manual drag, a .m3u
+   * import, an emptied library). Returns true when a sort was active.
+   */
+  function clearSort(options) {
+    var wasActive = isSortActive();
+    state.sort = { key: null, direction: 'none' };
+    state.sortBaseline = null;
+    syncSortUi();
+    if (wasActive && options && options.silent !== true) {
+      setStatus(SORT_CLEARED, false);
+    }
+    return wasActive;
+  }
+
+  /**
+   * Fold a new import into an active column sort (re-sort only: the caller
+   * still renumbers, rebuilds, renders and saves). The new tracks were appended
+   * to the manual baseline too, so 'none' still restores the pre-sort order.
+   * Returns true when a sort was applied.
+   */
+  function refreshSortAfterImport() {
+    if (!isSortActive()) {
+      return false;
+    }
+    syncSortBaseline();
+    state.tracks = core.sortTracks(state.tracks, state.sort.key, state.sort.direction);
+    return true;
+  }
+
+  /**
+   * A duration probe just learned a length, so a duration sort may be stale.
+   * Re-apply it (quietly, with the whole pipeline) once the probe batch has
+   * drained — probing must never block playback, and only this one column can
+   * be affected.
+   */
+  function refreshSortAfterProbes() {
+    if (!isSortActive() || state.sort.key !== 'duration') {
+      return false;
+    }
+    applySortOrder({ silent: true });
+    return true;
+  }
+
+  /* --- Compact list density (session only) ------------------------------- */
+
+  /**
+   * setCompact(on) — toggle the `.compact` class on #playlist. Rows get
+   * shorter/tighter via CSS; the choice is deliberately session-only (it is not
+   * part of the persisted settings) and survives re-renders because it lives on
+   * the list element, which is never rebuilt.
+   */
+  function setCompact(on, options) {
+    state.compact = !!on;
+    toggleClass(refs.playlist, 'compact', state.compact);
+    syncDensityUi();
+    if (!options || options.silent !== true) {
+      setStatus(state.compact ? DENSITY_ON : DENSITY_OFF, false);
+    }
+    return state.compact;
+  }
+
+  function toggleDensity(options) {
+    return setCompact(!state.compact, options);
+  }
+
+  function syncDensityUi() {
+    var el = refs.densityToggle;
+    if (!el) {
+      return;
+    }
+    toggleClass(el, 'is-active', state.compact);
+    el.setAttribute('aria-pressed', state.compact ? 'true' : 'false');
+    el.title = state.compact ? 'Switch to comfortable list density' : 'Toggle compact list density';
+  }
+
+  function initDensity() {
+    if (refs.densityToggle) {
+      refs.densityToggle.addEventListener('click', function () {
+        toggleDensity();
+      });
+    }
+    // Paint the button and make sure the list matches state.compact on boot.
+    setCompact(state.compact, { silent: true });
   }
 
   /* --- .m3u export ------------------------------------------------------- */
@@ -3779,12 +4202,15 @@
     state.upNext = [];
     state.history = [];
     state.shuffledOrder = [];
+    state.sort = { key: null, direction: 'none' };
+    state.sortBaseline = null;
     activeTrackId = null;
     failedTrackIds = {};
     probeQueue = []; // in-flight probes finish quietly against a detached track
     coverQueue = []; // ditto for cover scans: they find the track removed
 
     rebuildShuffledOrder();
+    syncSortUi();
     renderPlaylist();
     renderQueuePanel();
     updateNowPlaying(null);
@@ -4681,6 +5107,9 @@
     refs.exportM3u = byId('export-m3u');
     refs.importM3u = byId('import-m3u');
     refs.m3uInput = byId('m3u-input');
+    // Playlist toolbar: sortable columns + the compact density toggle
+    refs.sortButtons = sortButtonEntries();
+    refs.densityToggle = byId('density-toggle');
     // Player bar
     refs.nowTitle = byId('now-title');
     refs.nowArtist = byId('now-artist');
@@ -4787,6 +5216,18 @@
    *   - exportM3U() serialises the playlist (core.serializeM3U) and downloads
    *     it; importM3U(text) parses it (core.parseM3U) and REPLACES the playlist
    *     with the tracks whose file names match the library, case-insensitively.
+   *
+   * Sortable columns + density (T13):
+   *   - state.sort = {key, direction} is the header state; drive it through
+   *     setSort(key, 'asc'|'desc'|'none') or cycleSort(key) so the array order,
+   *     every track's `order`, shuffledOrder, the rows and the headers stay in
+   *     step. 'none' restores state.sortBaseline, the manual order captured
+   *     when the sort started.
+   *   - The sorted array order IS the persisted order (each track's `order`
+   *     value), so a sorted view survives a reload; the sort state itself is
+   *     session-only. clearSort() drops it without restoring the baseline.
+   *   - state.compact + `.compact` on #playlist is the session-only density
+   *     toggle (setCompact/toggleDensity); it is deliberately not persisted.
    */
   var appApi = {
     state: state,
@@ -4885,6 +5326,19 @@
     openM3UPicker: openM3UPicker,
     exportFileName: exportFileName,
     matchPlaylistEntries: matchPlaylistEntries,
+    // sortable columns + list density
+    setSort: setSort,
+    cycleSort: cycleSort,
+    nextSortDirection: nextSortDirection,
+    clearSort: clearSort,
+    syncSortUi: syncSortUi,
+    isSortActive: isSortActive,
+    sortButtonEntries: sortButtonEntries,
+    refreshSortAfterImport: refreshSortAfterImport,
+    refreshSortAfterProbes: refreshSortAfterProbes,
+    setCompact: setCompact,
+    toggleDensity: toggleDensity,
+    syncDensityUi: syncDensityUi,
     // media session
     initMediaSession: initMediaSession,
     updateMediaSessionMetadata: updateMediaSessionMetadata,
@@ -4934,6 +5388,8 @@
     initLibrary(); // storage meter + #clear / #clear-site-data
     initPlaylistEditing(); // drag reordering + .remove-track
     initSearch(); // #search (visual filter only)
+    initSort(); // #sort-title / #sort-artist / #sort-duration (asc/desc/none)
+    initDensity(); // #density-toggle (session-only .compact on #playlist)
     initM3U(); // #export-m3u / #import-m3u
     renderPlaylist();
     if (typeof window !== 'undefined') {

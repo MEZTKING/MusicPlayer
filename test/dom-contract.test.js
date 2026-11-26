@@ -199,3 +199,72 @@ test('the stylesheet carries the playlist-editing hooks (filter, drag, row actio
   assert.match(css, /\.remove-track:hover\s*\{[^}]*color:\s*var\(--danger\)/,
     'the remove action should read as destructive');
 });
+
+test('the sortable column headers and the density toggle exist as buttons', () => {
+  for (const key of ['title', 'artist', 'duration']) {
+    const tag = (html.match(new RegExp(`<button[^>]*\\sid="sort-${key}"[^>]*>`, 'i')) || [])[0];
+    assert.ok(tag, `#sort-${key} should be a <button>`);
+    assert.match(tag, /type="button"/);
+    assert.match(tag, new RegExp(`data-sort-key="${key}"`), `#sort-${key} names its column`);
+    assert.match(tag, /aria-pressed="false"/, 'no column starts sorted');
+    assert.match(tag, /title="Sort by /, `#sort-${key} explains itself`);
+  }
+  assert.match(html, /class="toolbar-label"[^>]*>Sort</, 'the toolbar labels the sort controls');
+  assert.match(html, /<button[^>]*\sid="sort-title"[^>]*>\s*Title\s*<\/button>/,
+    'the title header is labelled like a column');
+
+  const densityTag = (html.match(/<button[^>]*\sid="density-toggle"[^>]*>/i) || [])[0];
+  assert.ok(densityTag, '#density-toggle should be a <button>');
+  assert.match(densityTag, /type="button"/);
+  assert.match(densityTag, /aria-pressed="false"/, 'the list starts comfortable');
+  assert.match(html, /<button[^>]*id="density-toggle"[^>]*>\s*Compact\s*<\/button>/,
+    'the toggle is labelled');
+});
+
+test('the sort controls sit in the playlist toolbar above the tracks', () => {
+  const toolbar = (html.match(/<div class="playlist-toolbar">[\s\S]*?<\/div>/) || [])[0];
+  assert.ok(toolbar, 'a .playlist-toolbar should exist');
+  for (const id of ['sort-title', 'sort-artist', 'sort-duration', 'density-toggle']) {
+    assert.ok(toolbar.includes(`id="${id}"`), `#${id} belongs to the sort toolbar`);
+  }
+  assert.ok(
+    html.indexOf('id="sort-title"') < html.indexOf('id="playlist"'),
+    'the headers come before the list they sort'
+  );
+});
+
+test('the stylesheet compacts the rows when #playlist has .compact', () => {
+  const basePadding = Number((/\.track-row\s*\{[^}]*padding:\s*(\d+)px/.exec(css) || [])[1]);
+  const compactPadding = Number(
+    (/\.playlist\.compact\s+\.track-row\s*\{[^}]*padding:\s*(\d+)px/.exec(css) || [])[1]
+  );
+  assert.ok(basePadding > 0, '.track-row has a base padding');
+  assert.ok(compactPadding > 0, '.playlist.compact .track-row has its own padding');
+  assert.ok(compactPadding < basePadding, 'compact rows are shorter than comfortable ones');
+
+  assert.match(css, /\.playlist\.compact\s+\.track-title\s*\{[^}]*font-size:/,
+    'compact mode tightens the title type');
+  assert.match(css, /\.playlist\.compact\s+\.track-artist\s*\{[^}]*font-size:/,
+    'compact mode tightens the artist type');
+
+  // The sort direction is drawn by CSS from the data-direction the app sets,
+  // and the active header is visually distinct.
+  assert.match(css, /\.sort-button\.is-active\s*\{/, 'the active column is highlighted');
+  assert.match(css, /\.sort-button\[data-direction="asc"\]::after\s*\{[^}]*content:/,
+    'ascending shows an arrow');
+  assert.match(css, /\.sort-button\[data-direction="desc"\]::after\s*\{[^}]*content:/,
+    'descending shows an arrow');
+  assert.match(css, /\.button\.is-active\s*\{/, 'the density toggle reuses the active button style');
+});
+
+test('app.js wires the sort headers to the pure helper and the compact class to #playlist', () => {
+  const app = fs.readFileSync(path.join(ROOT, 'js', 'app.js'), 'utf8');
+
+  assert.match(app, /core\.sortTracks\(/, 'sorting goes through PlayerCore.sortTracks');
+  for (const id of ['sort-title', 'sort-artist', 'sort-duration', 'density-toggle']) {
+    assert.ok(app.includes(`'${id}'`), `app.js should reference #${id}`);
+  }
+  assert.match(app, /toggleClass\(refs\.playlist,\s*'compact'/, '.compact is set on #playlist');
+  assert.match(app, /aria-sort/, 'the headers expose aria-sort');
+  assert.match(app, /data-direction/, 'the headers expose the arrow direction');
+});

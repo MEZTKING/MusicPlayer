@@ -505,6 +505,31 @@ input.visually-hidden:focus-visible + label.button {
   }
 }
 
+/* Compact density (#density-toggle): shorter, tighter rows. Session only. */
+.playlist.compact .track-row {
+  padding: 3px 12px;
+  gap: 8px;
+}
+
+.playlist.compact .track-title {
+  font-size: 13px;
+}
+
+.playlist.compact .track-artist {
+  font-size: 11px;
+}
+
+.playlist.compact .track-index,
+.playlist.compact .track-duration {
+  font-size: 11px;
+}
+
+.playlist.compact .row-action {
+  width: 22px;
+  height: 22px;
+  font-size: 15px;
+}
+
 /* Drop target feedback while OS files are dragged over the page. */
 html.is-dragging-files .playlist-panel {
   border-color: var(--accent);
