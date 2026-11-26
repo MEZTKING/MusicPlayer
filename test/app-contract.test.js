@@ -33,6 +33,39 @@ function splitClasses(value) {
   return new Set(String(value || '').split(/\s+/).filter(Boolean));
 }
 
+/**
+ * A 2D canvas context that records what was drawn. The app only uses
+ * clearRect + fillRect (one rect per bar), which is all the visualizer tests
+ * need to inspect: bar heights, the idle baseline and the bar colour.
+ */
+function createFakeCanvasContext(canvas) {
+  const context = {
+    canvas,
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    clearRectCalls: [],
+    fillRectCalls: [],
+    clearRect(x, y, width, height) {
+      context.clearRectCalls.push({ x, y, width, height });
+    },
+    fillRect(x, y, width, height) {
+      context.fillRectCalls.push({ x, y, width, height, fillStyle: context.fillStyle });
+    },
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    fill() {},
+    reset() {
+      context.clearRectCalls.length = 0;
+      context.fillRectCalls.length = 0;
+    }
+  };
+  return context;
+}
+
 class FakeClassList {
   constructor(element) {
     this.element = element;
@@ -127,6 +160,18 @@ class FakeElement {
     this.hidden = false;
     this.id = '';
     this.title = '';
+    // Real DOM elements mirror `alt` between the property and the attribute;
+    // the player bar's <img id="cover-art"> is the only user of it.
+    Object.defineProperty(this, 'alt', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return this.attributes.has('alt') ? this.attributes.get('alt') : '';
+      },
+      set(value) {
+        this.attributes.set('alt', value === null || value === undefined ? '' : String(value));
+      }
+    });
     this.value = '';
     this.files = null;
     this.checked = false;
@@ -315,6 +360,17 @@ class FakeElement {
       node = node.parentNode;
     }
     return null;
+  }
+
+  /** Canvas 2D context (the visualizer is the only canvas in the shell). */
+  getContext(type) {
+    if (String(type) !== '2d') {
+      return null;
+    }
+    if (!this._context2d) {
+      this._context2d = createFakeCanvasContext(this);
+    }
+    return this._context2d;
   }
 }
 
@@ -567,6 +623,99 @@ class FakeMediaMetadata {
   }
 }
 
+/* =========================================================================
+ * Fake Web Audio (visualizer): one context, one analyser, one source/element
+ * ====================================================================== */
+
+class FakeAnalyser {
+  constructor() {
+    this.fftSize = 2048; // the Web Audio default
+    this.smoothingTimeConstant = 0.8;
+    this.connectCalls = [];
+    this.disconnectCalls = 0;
+    this.reads = 0;
+    this.tone = 0; // bumped by the tests to make the bars move
+  }
+
+  get frequencyBinCount() {
+    return Math.floor(this.fftSize / 2);
+  }
+
+  connect(node) {
+    this.connectCalls.push(node);
+    return node;
+  }
+
+  disconnect() {
+    this.disconnectCalls += 1;
+  }
+
+  getByteFrequencyData(array) {
+    this.reads += 1;
+    for (let index = 0; index < array.length; index += 1) {
+      array[index] = (index * 13 + this.tone * 41) % 256;
+    }
+  }
+}
+
+class FakeMediaElementSource {
+  constructor(element) {
+    this.element = element;
+    this.connectCalls = [];
+    this.disconnectCalls = 0;
+  }
+
+  connect(node) {
+    this.connectCalls.push(node);
+    return node;
+  }
+
+  disconnect() {
+    this.disconnectCalls += 1;
+  }
+}
+
+class FakeAudioContext {
+  constructor(state = 'running') {
+    this.state = state;
+    this.destination = { kind: 'destination' };
+    this.analysers = [];
+    this.mediaElementSources = [];
+    this.resumeCalls = 0;
+    this.closeCalls = 0;
+  }
+
+  createAnalyser() {
+    const analyser = new FakeAnalyser();
+    this.analysers.push(analyser);
+    return analyser;
+  }
+
+  createMediaElementSource(element) {
+    // A real browser throws if the element already has a source.
+    if (this.mediaElementSources.some((source) => source.element === element)) {
+      const error = new Error('The HTMLMediaElement is already connected to another node');
+      error.name = 'InvalidStateError';
+      throw error;
+    }
+    const source = new FakeMediaElementSource(element);
+    this.mediaElementSources.push(source);
+    return source;
+  }
+
+  resume() {
+    this.resumeCalls += 1;
+    this.state = 'running';
+    return Promise.resolve();
+  }
+
+  close() {
+    this.closeCalls += 1;
+    this.state = 'closed';
+    return Promise.resolve();
+  }
+}
+
 /**
  * A tiny but honest IndexedDB stand-in: one database namespace, object stores
  * with a keyPath, readwrite transactions that report oncomplete/onerror/onabort
@@ -729,21 +878,50 @@ function createFakeIndexedDb(options = {}) {
     }
   }
 
+  class FakeConnection {
+    constructor(db) {
+      this.db = db;
+      this.closed = false;
+      this.onversionchange = null;
+      const self = this;
+      this.objectStoreNames = {
+        contains(storeName) {
+          return self.db.stores.has(String(storeName));
+        },
+        get length() {
+          return self.db.stores.size;
+        }
+      };
+    }
+
+    createObjectStore(name) {
+      return this.db.createObjectStore(name);
+    }
+
+    transaction(name, mode) {
+      if (this.closed) {
+        const error = new Error('connection is closed');
+        error.name = 'InvalidStateError';
+        throw error;
+      }
+      return this.db.transaction(name, mode);
+    }
+
+    close() {
+      if (this.closed) {
+        return;
+      }
+      this.closed = true;
+      connections.delete(this);
+      flushDeletes();
+    }
+  }
+
   class FakeDatabase {
     constructor(name, version) {
       this.name = String(name);
       this.version = version;
-      this.closed = false;
       this.stores = new Map();
-      const self = this;
-      this.objectStoreNames = {
-        contains(storeName) {
-          return self.stores.has(String(storeName));
-        },
-        get length() {
-          return self.stores.size;
-        }
-      };
     }
 
     createObjectStore(name) {
@@ -756,11 +934,6 @@ function createFakeIndexedDb(options = {}) {
     }
 
     transaction(name, mode) {
-      if (this.closed) {
-        const error = new Error('connection is closed');
-        error.name = 'InvalidStateError';
-        throw error;
-      }
       if (!this.stores.has(String(name))) {
         const error = new Error('no such object store: ' + name);
         error.name = 'NotFoundError';
@@ -769,12 +942,6 @@ function createFakeIndexedDb(options = {}) {
       const tx = new FakeTransaction(this, mode || 'readonly');
       state.transactions.push({ mode: tx.mode, store: String(name) });
       return tx;
-    }
-
-    close() {
-      this.closed = true;
-      connections.delete(this);
-      flushDeletes();
     }
   }
 
@@ -810,8 +977,11 @@ function createFakeIndexedDb(options = {}) {
           db.version = version;
           upgrade = true;
         }
-        connections.add(db);
-        request.result = db;
+        // A fresh open() always hands back a usable connection, even when an
+        // earlier one was closed (reopening after closeLibraryDb()).
+        const connection = new FakeConnection(db);
+        connections.add(connection);
+        request.result = connection;
         if (upgrade && typeof request.onupgradeneeded === 'function') {
           request.onupgradeneeded({ type: 'upgradeneeded', target: request, oldVersion: 0 });
         }
@@ -892,8 +1062,13 @@ function fakeBlob(size = 2048, type = 'audio/mpeg') {
  *   options.rejectActions array of media session actions that throw on install
  *   options.indexedDb  the object installed as window.indexedDB (see
  *                      createFakeIndexedDb)
+ *   options.blob       true to install a minimal Blob constructor
  *   options.estimate   navigator.storage.estimate(): {usage, quota} | a
  *                      function returning one | 'reject' | 'throw' | absent
+ *   options.audioContext  omit for a working Web Audio stub, 'none' for a
+ *                      browser without AudioContext
+ *   options.audioContextThrows  the AudioContext constructor throws
+ *   options.audioContextState   the state new contexts start in ('suspended')
  */
 function createSandbox(options = {}) {
   const doc = createDocument();
@@ -977,6 +1152,19 @@ function createSandbox(options = {}) {
       revoked.push(url);
     }
   };
+  // A minimal Blob stand-in, installed only where a test needs one (the stored
+  // blob without a MIME type that playableBlobFor() re-types).
+  if (options.blob) {
+    box.Blob = function BlobStub(parts, settings) {
+      const list = Array.isArray(parts) ? parts : [parts];
+      this.parts = list;
+      this.type = (settings && settings.type) || '';
+      this.size = list.reduce(
+        (total, part) => total + (part && typeof part.size === 'number' ? part.size : 0),
+        0
+      );
+    };
+  }
   box.setTimeout = (fn, delay) => {
     timerSeq += 1;
     timers.set(timerSeq, { fn, delay, cleared: false });
@@ -989,14 +1177,42 @@ function createSandbox(options = {}) {
       timers.delete(id);
     }
   };
-  box.requestAnimationFrame = () => 0;
-  box.cancelAnimationFrame = () => {};
+
+  // A fake requestAnimationFrame that queues callbacks instead of running them,
+  // so a test decides exactly when (and how often) the visualizer draws.
+  const animationFrames = [];
+  let frameSeq = 0;
+  box.requestAnimationFrame = (fn) => {
+    frameSeq += 1;
+    animationFrames.push({ id: frameSeq, fn, cancelled: false, ran: false });
+    return frameSeq;
+  };
+  box.cancelAnimationFrame = (id) => {
+    const frame = animationFrames.find((entry) => entry.id === id);
+    if (frame) {
+      frame.cancelled = true;
+    }
+  };
   box.console = {
     log() {},
     info() {},
     warn() {},
     error: (...args) => consoleErrors.push(args.map(String).join(' '))
   };
+
+  // Web Audio: one constructor that records every context it creates, so the
+  // "never two AudioContexts / one source per element" rules are testable.
+  const audioContexts = [];
+  if (options.audioContext !== 'none') {
+    box.AudioContext = function AudioContextStub() {
+      if (options.audioContextThrows) {
+        throw new Error('Web Audio is unavailable');
+      }
+      const audioContext = new FakeAudioContext(options.audioContextState || 'running');
+      audioContexts.push(audioContext);
+      return audioContext;
+    };
+  }
 
   const context = vm.createContext(box);
   vm.runInContext(appSource, context, { filename: 'js/app.js' });
@@ -1009,12 +1225,15 @@ function createSandbox(options = {}) {
     objectUrls,
     revoked,
     timers,
+    animationFrames,
+    audioContexts,
     consoleErrors,
     storage,
     mediaSession,
     app: box.window.MusicPlayerApp,
     byId: (id) => doc.getElementById(id),
     pendingTimers: () => Array.from(timers.values()).filter((timer) => !timer.cleared),
+    pendingFrames: () => animationFrames.filter((frame) => !frame.cancelled && !frame.ran),
     estimateCalls: () => estimateCalls
   };
 }
@@ -1025,6 +1244,101 @@ function createSandbox(options = {}) {
 
 function makeFile(name, type = '') {
   return { name, type, size: 1024, lastModified: 1700000000000 };
+}
+
+/* -------------------------------------------------------------------------
+ * Cover-art byte fixtures (tiny but spec-shaped ID3v2.3 / MP4 containers)
+ * ---------------------------------------------------------------------- */
+
+const COVER_JPEG = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01];
+const COVER_PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d];
+
+function latin1Bytes(text) {
+  return Array.from(String(text), (char) => char.charCodeAt(0) & 0xff);
+}
+
+function u32(value) {
+  return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+}
+
+function synchsafe32(value) {
+  return [(value >>> 21) & 0x7f, (value >>> 14) & 0x7f, (value >>> 7) & 0x7f, value & 0x7f];
+}
+
+/** A complete ID3v2.3 tag holding a single APIC (front cover) frame. */
+function id3WithCover(image = COVER_JPEG, mime = 'image/jpeg') {
+  const payload = [
+    0x00, // text encoding: latin1
+    ...latin1Bytes(mime), 0x00, // MIME type, NUL terminated
+    0x03, // picture type: front cover
+    0x00, // empty description, NUL terminated
+    ...image
+  ];
+  const frame = [...latin1Bytes('APIC'), ...u32(payload.length), 0x00, 0x00, ...payload];
+  return Uint8Array.from([
+    ...latin1Bytes('ID3'), 3, 0x00, 0x00, ...synchsafe32(frame.length), ...frame
+  ]);
+}
+
+function mp4Atom(type, payload) {
+  // Atoms are built from nested byte arrays (a full box, then its children):
+  // flatten completely so the size field counts bytes, not array entries.
+  const body = [].concat(payload).flat(Infinity);
+  return [].concat(u32(8 + body.length), latin1Bytes(type), body);
+}
+
+/** A minimal M4A layout: ftyp + moov.udta.meta.ilst.covr.data. */
+function mp4WithCover(image = COVER_PNG, typeCode = 14) {
+  const data = mp4Atom('data', [
+    [0x00, (typeCode >>> 16) & 0xff, (typeCode >>> 8) & 0xff, typeCode & 0xff, 0, 0, 0, 0],
+    image
+  ]);
+  const covr = mp4Atom('covr', [data]);
+  const ilst = mp4Atom('ilst', [covr]);
+  const meta = mp4Atom('meta', [[0, 0, 0, 0], ilst]);
+  const udta = mp4Atom('udta', [meta]);
+  const moov = mp4Atom('moov', [udta]);
+  const ftyp = mp4Atom('ftyp', [latin1Bytes('M4A '), u32(0)]);
+  return Uint8Array.from([].concat(ftyp, moov));
+}
+
+/**
+ * A File whose bytes are produced by `read`, which may be a Uint8Array, a
+ * Node ArrayBuffer, a promise of either, or a function returning one (so a test
+ * can hold the cover scan open and prove nothing waits for it).
+ */
+function makeBytesFile(name, type, read) {
+  const file = makeFile(name, type);
+  file.readCalls = 0;
+  file.arrayBuffer = function arrayBuffer() {
+    file.readCalls += 1;
+    const value = typeof read === 'function' ? read() : read;
+    if (value && typeof value.then === 'function') {
+      return value.then(toArrayBuffer);
+    }
+    return Promise.resolve(toArrayBuffer(value));
+  };
+  return file;
+}
+
+function toArrayBuffer(value) {
+  if (!value) {
+    return null;
+  }
+  if (value instanceof Uint8Array) {
+    return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+  }
+  return value; // already an ArrayBuffer
+}
+
+/** A promise plus its settle functions (to keep an async read pending). */
+function deferred() {
+  const box = {};
+  box.promise = new Promise((resolve, reject) => {
+    box.resolve = resolve;
+    box.reject = reject;
+  });
+  return box;
 }
 
 function selectFiles(harness, files, inputId = 'file-input') {
@@ -1095,6 +1409,45 @@ function setSlider(harness, id, value, type) {
 
 function tick() {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Let queued promise chains (indexedDB writes, cover scans) settle. */
+async function settle(rounds = 6) {
+  for (let index = 0; index < rounds; index += 1) {
+    await tick();
+  }
+}
+
+/** Run up to `count` queued requestAnimationFrame callbacks. */
+function flushFrames(harness, count = 1) {
+  let ran = 0;
+  for (let index = 0; index < count; index += 1) {
+    const pending = harness.pendingFrames();
+    if (!pending.length) {
+      break;
+    }
+    const frame = pending[0];
+    frame.ran = true;
+    frame.fn();
+    ran += 1;
+  }
+  return ran;
+}
+
+/** The visualizer canvas' 2D context (recording what was drawn). */
+function canvasContext(harness) {
+  return harness.byId('visualizer').getContext('2d');
+}
+
+/**
+ * The heights of the bars from the most recent frame, and reset the recorder so
+ * the next assertion only sees the next frame.
+ */
+function takeBarHeights(harness) {
+  const context = canvasContext(harness);
+  const heights = context.fillRectCalls.map((call) => call.height);
+  context.reset();
+  return heights;
 }
 
 /**
@@ -3159,6 +3512,88 @@ test('library: restored tracks are playable and keep their cover art', async () 
   assert.equal(harness.byId('cover-art').getAttribute('src'), track.coverUrl);
 });
 
+test('library: a stored blob that lost its MIME type gets the recorded type back', async () => {
+  const idb = createFakeIndexedDb();
+  // Safari has been known to hand back a blob without its type; the record keeps
+  // the audio type, so the element still gets a sniffable blob.
+  const untyped = { size: 4096, type: '' };
+  idb.seed([
+    { id: 'untyped', name: 'song.mp3', title: 'Song', artist: 'Artist', duration: 12, type: 'audio/mpeg', blob: untyped, coverBlob: null, order: 0 }
+  ]);
+
+  const retyped = createSandbox({ indexedDb: idb.indexedDB, blob: true });
+  await tick();
+
+  const track = retyped.app.state.tracks[0];
+  const wrapped = retyped.objectUrls[0].value;
+  assert.equal(wrapped instanceof retyped.box.Blob, true, 'the URL wraps a blob that knows its type');
+  assert.equal(wrapped.type, 'audio/mpeg', 'with the type the record remembered');
+  assert.equal(track.url, retyped.objectUrls[0].url);
+  assert.equal(track.blob, untyped, 'the stored bytes are kept as they were');
+
+  // Without a Blob constructor the stored bytes are used unchanged.
+  const plain = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  const fallback = plain.app.state.tracks[0];
+  assert.equal(fallback.blob, untyped);
+  assert.equal(fallback.url, plain.objectUrls[0].url);
+});
+
+test('library: records with duplicate or missing order values keep their order', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', title: 'A', order: 1 }),
+    storedTrack({ id: 'b', title: 'B', order: 1 }),
+    { id: 'c', name: 'c.mp3', title: 'C', duration: 5, type: 'audio/mpeg', blob: fakeBlob(), coverBlob: null },
+    storedTrack({ id: 'd', title: 'D', order: 0 })
+  ]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  // Ties keep the order IndexedDB returned them in, and a record without an
+  // order falls back to its position rather than jumping to the front.
+  assert.deepEqual(rowTitles(harness), ['D', 'A', 'B', 'C']);
+  assert.deepEqual(Array.from(harness.app.state.tracks, (track) => track.order), [0, 1, 2, 3]);
+});
+
+test('library: a restored library is saved again without losing its blobs', async () => {
+  const idb = createFakeIndexedDb();
+  const cover = fakeBlob(700, 'image/png');
+  idb.seed([storedTrack({ id: 'a', title: 'Alpha', order: 0, coverBlob: cover })]);
+
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  const track = harness.app.state.tracks[0];
+
+  harness.app.saveLibrary();
+  await tick();
+
+  const [record] = idb.dump();
+  assert.equal(idb.dump().length, 1, 'the record is rewritten, not duplicated');
+  assert.equal(record.id, 'a');
+  assert.equal(record.blob, track.blob, 'a restored track keeps the blob it was loaded from');
+  assert.equal(record.coverBlob, track.coverBlob, 'and its cover art');
+  assert.equal(record.duration, 120);
+});
+
+test('library: a closed connection is reopened by the next save', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  assert.equal(idb.state.opens.length, 1);
+
+  harness.app.closeLibraryDb();
+  assert.equal(idb.openConnectionCount(), 0, 'the connection was released');
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+
+  assert.equal(idb.state.opens.length >= 2, true, 'the database was opened again');
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.name), ['a.mp3']);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+});
+
 test('library: unusable stored records are skipped, the rest still load', async () => {
   const idb = createFakeIndexedDb();
   idb.seed([
@@ -3434,6 +3869,25 @@ test('storage: the meter is refreshed when the library changes', async () => {
   assert.equal(meterText(harness).textContent, 'Used 400 B of 1000 B');
 });
 
+test('storage: the meter is re-measured once the write lands', async () => {
+  const idb = createFakeIndexedDb();
+  // The browser only counts a blob once the transaction committed, so the
+  // figure taken when the import started is stale.
+  const harness = createSandbox({
+    indexedDb: idb.indexedDB,
+    estimate: () => ({ usage: idb.dump().length * 500, quota: 1000 })
+  });
+  await tick();
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '0');
+
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+
+  assert.equal(idb.dump().length, 1, 'the record was written');
+  assert.equal(harness.byId('storage-meter').getAttribute('aria-valuenow'), '50');
+  assert.equal(meterText(harness).textContent, 'Used 500 B of 1000 B');
+});
+
 test('storage: an estimate without a quota still shows the usage', async () => {
   const harness = createSandbox({ estimate: { usage: 2048 } });
   await tick();
@@ -3561,6 +4015,38 @@ test('clear site data: the storage meter drops to zero afterwards', async () => 
   assert.equal(meterText(harness).textContent, 'Used 0 B of 1000 B');
 });
 
+test('clear site data: a delete blocked by another tab never blocks playback', async () => {
+  const idb = createFakeIndexedDb();
+  const otherTab = createSandbox({ indexedDb: idb.indexedDB }); // holds a connection open
+  await tick();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  await tick();
+
+  clickById(harness, 'clear-site-data');
+  await tick();
+  assert.equal(idb.pendingDeletes(), 1, 'the delete is waiting for the other tab');
+  assert.equal(harness.app.state.tracks.length, 0, 'the library is already empty');
+  assert.equal(rows(harness).length, 0);
+
+  // Everything keeps working while the delete waits.
+  selectFiles(harness, [makeFile('fresh.mp3', 'audio/mpeg')]);
+  await tick();
+  assert.equal(rows(harness).length, 1);
+  clickRow(harness, 0);
+  assert.equal(primaryAudio(harness).playCalls, 1);
+
+  otherTab.app.closeLibraryDb();
+  await tick();
+  assert.equal(idb.pendingDeletes(), 0, 'the delete ran once the connection was released');
+  // The fresh import landed while the delete was still blocked. Once the old
+  // database is gone, it is saved into a fresh one (same as a normal import
+  // after clearing site data).
+  assert.deepEqual(Array.from(idb.dump(), (record) => record.name), ['fresh.mp3']);
+  assert.equal(harness.consoleErrors.length, 0);
+});
+
 test('clear site data: an empty library still reports and does not throw', async () => {
   const idb = createFakeIndexedDb();
   const harness = createSandbox({ indexedDb: idb.indexedDB });
@@ -3675,6 +4161,27 @@ test('clear: #clear empties the playlist but keeps settings and the database', a
   assert.equal(idb.dump().length, 0, 'the emptied library is persisted');
 });
 
+test('clear: the emptied library stays empty after a reload', async () => {
+  const idb = createFakeIndexedDb();
+  idb.seed([
+    storedTrack({ id: 'a', title: 'Alpha', order: 0 }),
+    storedTrack({ id: 'b', title: 'Beta', order: 1 })
+  ]);
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  assert.deepEqual(rowTitles(harness), ['Alpha', 'Beta']);
+
+  clickById(harness, 'clear');
+  await tick();
+  assert.equal(idb.dump().length, 0, 'the store holds the emptied library');
+
+  const next = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  assert.equal(rows(next).length, 0);
+  assert.equal(next.byId('empty-state').hidden, false);
+  assert.equal(next.app.state.tracks.length, 0);
+});
+
 test('clear: #clear on an empty playlist is a quiet no-op', async () => {
   const harness = createSandbox();
   clickById(harness, 'clear');
@@ -3741,4 +4248,474 @@ test('js/app.js persists the library in IndexedDB, never in localStorage', () =>
   assert.match(appSource, /storage\.setItem\(core\.SETTINGS_KEY/);
   assert.ok(!/localStorage[\s\S]{0,80}(blob|coverBlob|file)/i.test(appSource.replace(/[\s\S]*?var core =/, '')),
     'audio blobs never reach localStorage');
+});
+
+/* =========================================================================
+ * Cover art (best-effort extraction, never blocks import or playback)
+ * ====================================================================== */
+
+test('cover: an imported MP3 with an APIC frame keeps and persists its art', async () => {
+  const idb = createFakeIndexedDb();
+  const harness = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+
+  const file = makeBytesFile('with-art.mp3', 'audio/mpeg', id3WithCover());
+  selectFiles(harness, [file]);
+  await settle();
+
+  const [track] = harness.app.state.tracks;
+  assert.ok(track.coverBlob, 'the parsed picture is kept on the track');
+  assert.equal(track.coverBlob.type, 'image/jpeg');
+  assert.match(track.coverUrl, /^blob:test\//);
+  const entry = harness.objectUrls.find((item) => item.value === track.coverBlob);
+  assert.ok(entry, 'the cover blob got an object URL');
+  assert.equal(track.coverUrl, entry.url);
+
+  const [stored] = idb.dump();
+  assert.equal(stored.coverBlob, track.coverBlob, 'the record persists coverBlob');
+  assert.equal(stored.order, 0);
+
+  // It is shown in the player bar only once the track is the current one.
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false);
+  clickRow(harness, 0);
+  assert.equal(harness.byId('cover-art').getAttribute('src'), track.coverUrl);
+  assert.match(harness.byId('cover-art').getAttribute('alt'), /cover$/);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('cover: an M4A covr atom is read as well', async () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeBytesFile('song.m4a', 'audio/mp4', mp4WithCover())]);
+  await settle();
+
+  const [track] = harness.app.state.tracks;
+  assert.ok(track.coverBlob);
+  assert.equal(track.coverBlob.type, 'image/png');
+  assert.match(track.coverUrl, /^blob:test\//);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('cover: files without art keep the placeholder and stay quiet', async () => {
+  const harness = createSandbox();
+  const garbage = new Uint8Array(64).fill(0x09);
+  selectFiles(harness, [
+    makeBytesFile('plain.mp3', 'audio/mpeg', garbage),
+    makeBytesFile('tiny.wav', 'audio/wav', new Uint8Array([1, 2, 3]))
+  ]);
+  await settle();
+
+  for (const track of harness.app.state.tracks) {
+    assert.equal(track.coverBlob, null);
+    assert.equal(track.coverUrl, null);
+  }
+  clickRow(harness, 0);
+  assert.equal(harness.byId('cover-art').hasAttribute('src'), false,
+    'no src means the CSS placeholder shows');
+  assert.equal(harness.byId('cover-art').getAttribute('alt'), '');
+  assert.deepEqual(harness.consoleErrors, []);
+  assert.match(harness.byId('status').textContent, /Added 2 tracks/);
+});
+
+test('cover: extraction is asynchronous and never blocks playback', async () => {
+  const harness = createSandbox();
+  const pendingRead = deferred();
+  const file = makeBytesFile('slow.mp3', 'audio/mpeg', () => pendingRead.promise);
+
+  selectFiles(harness, [file]);
+  assert.equal(harness.app.state.tracks[0].coverUrl, null, 'nothing is extracted yet');
+
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  assert.equal(audio.playCalls, 1, 'playback starts while the scan is pending');
+  assert.equal(file.readCalls, 1, 'the scan did start');
+  assert.equal(harness.byId('now-title').textContent, 'slow');
+
+  pendingRead.resolve(id3WithCover());
+  await settle();
+
+  const [track] = harness.app.state.tracks;
+  assert.match(track.coverUrl, /^blob:test\//);
+  assert.equal(harness.byId('cover-art').getAttribute('src'), track.coverUrl,
+    'the current track picks up its late cover');
+  assert.equal(audio.playCalls, 1, 'and playback was never restarted');
+});
+
+test('cover: a stale cover for the current track refreshes Media Session artwork', async () => {
+  const harness = createSandbox({ mediaSession: true });
+  const pendingRead = deferred();
+  selectFiles(harness, [makeBytesFile('lock.mp3', 'audio/mpeg', () => pendingRead.promise)]);
+  clickRow(harness, 0);
+
+  assert.deepEqual(harness.mediaSession.metadata.artwork, []);
+  pendingRead.resolve(id3WithCover());
+  await settle();
+
+  const [track] = harness.app.state.tracks;
+  assert.equal(harness.mediaSession.metadata.artwork.length, 1);
+  assert.equal(harness.mediaSession.metadata.artwork[0].src, track.coverUrl);
+});
+
+test('cover: a failed, throwing or missing read is a quiet no-op', async () => {
+  const harness = createSandbox();
+  const rejecting = makeBytesFile('a.mp3', 'audio/mpeg', () => Promise.reject(new Error('read failed')));
+  const throwing = makeFile('b.mp3', 'audio/mpeg');
+  throwing.arrayBuffer = () => {
+    throw new Error('arrayBuffer exploded');
+  };
+  const legacy = makeFile('c.mp3', 'audio/mpeg'); // no arrayBuffer, no FileReader
+
+  selectFiles(harness, [rejecting, throwing, legacy]);
+  await settle();
+  await settle();
+
+  assert.equal(harness.app.state.tracks.length, 3);
+  for (const track of harness.app.state.tracks) {
+    assert.equal(track.coverUrl, null);
+  }
+  assert.deepEqual(harness.consoleErrors, []);
+  assert.equal(harness.byId('status').classList.contains('is-error'), false);
+  assert.equal(harness.app.getCoverQueueLength(), 0, 'no scan slot leaked');
+});
+
+test('cover: at most two scans run at once and the queue drains', async () => {
+  const harness = createSandbox();
+  const reads = [deferred(), deferred(), deferred()];
+  const files = reads.map((read, index) =>
+    makeBytesFile('scan-' + index + '.mp3', 'audio/mpeg', () => read.promise));
+
+  selectFiles(harness, files);
+  assert.equal(harness.app.getCoverQueueLength(), 3);
+  assert.equal(files[0].readCalls, 1);
+  assert.equal(files[1].readCalls, 1);
+  assert.equal(files[2].readCalls, 0, 'the third scan waits for a free slot');
+
+  reads[0].resolve(id3WithCover());
+  await settle();
+  assert.equal(files[2].readCalls, 1, 'a finished scan frees its slot');
+  assert.equal(harness.app.getCoverQueueLength(), 2);
+
+  reads[1].resolve(null);
+  reads[2].resolve(null);
+  await settle();
+  assert.equal(harness.app.getCoverQueueLength(), 0);
+  assert.equal(harness.app.state.tracks[0].coverBlob !== null, true);
+  assert.equal(harness.app.state.tracks[2].coverBlob, null);
+});
+
+test('cover: a track that left the library never gets a cover', async () => {
+  const harness = createSandbox();
+  const pendingRead = deferred();
+  const file = makeBytesFile('gone.mp3', 'audio/mpeg', () => pendingRead.promise);
+
+  selectFiles(harness, [file]);
+  const urlsBefore = harness.objectUrls.length;
+  const [track] = harness.app.state.tracks;
+
+  // What #clear (and T11's remove) does: the track is no longer in the library.
+  harness.app.clearLibrary();
+  pendingRead.resolve(id3WithCover());
+  await settle();
+
+  assert.equal(track.coverBlob, null);
+  assert.equal(track.coverUrl, null);
+  assert.equal(harness.objectUrls.length, urlsBefore, 'no object URL was created');
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('cover: a track removed by index never gets a cover either', async () => {
+  const harness = createSandbox();
+  const pendingRead = deferred();
+  selectFiles(harness, [
+    makeBytesFile('first.mp3', 'audio/mpeg', () => pendingRead.promise),
+    makeFile('second.mp3', 'audio/mpeg')
+  ]);
+  const [track] = harness.app.state.tracks;
+  const urlsBefore = harness.objectUrls.length;
+
+  harness.app.state.tracks.splice(0, 1); // removed while its scan was running
+  pendingRead.resolve(id3WithCover());
+  await settle();
+
+  assert.equal(track.coverUrl, null);
+  assert.equal(harness.objectUrls.length, urlsBefore);
+});
+
+test('cover: a track that already has art is not read again', async () => {
+  const harness = createSandbox();
+  const file = makeBytesFile('again.mp3', 'audio/mpeg', id3WithCover());
+  const result = await harness.app.extractCoverForTrack({
+    id: 'existing',
+    coverBlob: fakeBlob(10, 'image/png'),
+    file
+  });
+
+  assert.equal(result, false);
+  assert.equal(file.readCalls, 0, 'no pointless file read');
+});
+
+test('cover: the stored cover art comes back after a reload', async () => {
+  const idb = createFakeIndexedDb();
+  const first = createSandbox({ indexedDb: idb.indexedDB });
+  await tick();
+  selectFiles(first, [makeBytesFile('kept.mp3', 'audio/mpeg', id3WithCover())]);
+  await settle();
+  assert.ok(idb.dump()[0].coverBlob, 'the cover reached IndexedDB');
+
+  const second = createSandbox({ indexedDb: idb.indexedDB });
+  await settle();
+
+  const [track] = second.app.state.tracks;
+  assert.ok(track.coverBlob, 'the restored track has its cover blob');
+  assert.match(track.coverUrl, /^blob:test\//);
+
+  clickRow(second, 0);
+  assert.equal(second.byId('cover-art').getAttribute('src'), track.coverUrl);
+});
+
+/* =========================================================================
+ * Visualizer (one AudioContext, one analyser, one source per element)
+ * ====================================================================== */
+
+test('visualizer: nothing is created before the user starts playback', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+
+  assert.equal(harness.audioContexts.length, 0, 'no AudioContext on load or import');
+  assert.equal(harness.app.getAudioGraph(), null);
+  assert.equal(harness.app.getMediaSourceCount(), 0);
+  assert.equal(harness.pendingFrames().length, 0, 'nothing animates while idle');
+
+  const idle = takeBarHeights(harness);
+  assert.equal(idle.length, 28, 'the idle baseline is already painted');
+  assert.equal(new Set(idle).size, 1, 'a flat baseline');
+});
+
+test('visualizer: playback builds one context, one analyser and one source', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(harness.audioContexts.length, 1, 'exactly one AudioContext');
+  const [context] = harness.audioContexts;
+  assert.equal(context.analysers.length, 1, 'exactly one AnalyserNode');
+  const [analyser] = context.analysers;
+  assert.equal(analyser.fftSize, 256);
+  assert.deepEqual(analyser.connectCalls, [context.destination], 'the analyser feeds the speakers');
+
+  const audio = primaryAudio(harness);
+  assert.equal(context.mediaElementSources.length, 1);
+  assert.equal(context.mediaElementSources[0].element, audio);
+  assert.deepEqual(context.mediaElementSources[0].connectCalls, [analyser]);
+  assert.equal(harness.app.getActiveSourceElement(), audio);
+  assert.equal(harness.app.getMediaSourceCount(), 1);
+  assert.equal(harness.pendingFrames().length, 1, 'the animation loop is running');
+});
+
+test('visualizer: bars animate while playing and idle when paused', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+  const audio = primaryAudio(harness);
+  const [context] = harness.audioContexts;
+  const [analyser] = context.analysers;
+
+  analyser.tone = 1;
+  canvasContext(harness).reset(); // drop the baseline frame drawn on selection
+  assert.equal(flushFrames(harness, 1), 1);
+  const firstFrame = takeBarHeights(harness);
+  assert.equal(firstFrame.length, 28);
+  assert.ok(new Set(firstFrame).size > 1, 'the bars follow the spectrum');
+  assert.equal(harness.pendingFrames().length, 1, 'the next frame is queued');
+
+  analyser.tone = 5;
+  assert.equal(flushFrames(harness, 1), 1);
+  const secondFrame = takeBarHeights(harness);
+  assert.notDeepEqual(secondFrame, firstFrame, 'a new frame moves the bars');
+
+  // Pause: the loop stops and the canvas falls back to its idle baseline.
+  audio.pause();
+  audio.emit('pause');
+  assert.equal(harness.pendingFrames().length, 0, 'no frames while paused');
+  const idle = takeBarHeights(harness);
+  assert.equal(idle.length, 28);
+  assert.equal(new Set(idle).size, 1, 'a flat baseline while paused');
+
+  // Resume: the loop starts again.
+  harness.app.togglePlayPause();
+  assert.equal(audio.playCalls, 2);
+  assert.equal(harness.pendingFrames().length, 1);
+  assert.equal(flushFrames(harness, 1), 1);
+  assert.ok(new Set(takeBarHeights(harness)).size > 1);
+});
+
+test('visualizer: a new active element reuses the context and the analyser', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  const [context] = harness.audioContexts;
+  const [analyser] = context.analysers;
+  const firstAudio = primaryAudio(harness);
+  const firstSource = context.mediaElementSources[0];
+
+  // The second element a crossfade would use.
+  const secondAudio = new harness.box.Audio();
+
+  assert.equal(harness.app.setupVisualizerFor(secondAudio), true);
+  assert.equal(harness.audioContexts.length, 1, 'the AudioContext is reused');
+  assert.equal(context.analysers.length, 1, 'the AnalyserNode is reused');
+  assert.equal(context.mediaElementSources.length, 2, 'one source per element');
+  assert.equal(firstSource.disconnectCalls, 1, 'the previous active source is disconnected');
+  assert.equal(context.mediaElementSources[1].connectCalls.at(-1), analyser);
+  assert.equal(harness.app.getActiveSourceElement(), secondAudio);
+  assert.equal(harness.app.getMediaSourceCount(), 2);
+  assert.equal(harness.app.getActiveSourceElement() === firstAudio, false);
+
+  // Asking again for the element that is already active is a no-op.
+  assert.equal(harness.app.setupVisualizerFor(secondAudio), true);
+  assert.equal(context.mediaElementSources.length, 2, 'never a second source');
+  assert.equal(firstSource.disconnectCalls, 1, 'the released source is not cut twice');
+  assert.equal(context.mediaElementSources[1].connectCalls.length, 1,
+    'the already connected source is not wired to the analyser twice');
+
+  // The play path never disconnects the element it is about to play.
+  const secondSource = context.mediaElementSources[1];
+  const connectsBefore = secondSource.connectCalls.length;
+  assert.equal(harness.app.ensureVisualizerFor(secondAudio), true);
+  assert.equal(secondSource.disconnectCalls, 0);
+  assert.equal(context.mediaElementSources.length, 2);
+  assert.equal(secondSource.connectCalls.length, connectsBefore, 'it stays connected');
+});
+
+test('visualizer: a closed context turns the visualizer off, never a second one', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(harness.app.getAudioGraph() !== null, true, 'the graph exists while playing');
+  const [context] = harness.audioContexts;
+  context.state = 'closed'; // a context the page (or the browser) shut down
+
+  assert.equal(harness.app.setupVisualizerFor(new harness.box.Audio()), false);
+  assert.equal(harness.audioContexts.length, 1, 'a second AudioContext is never created');
+  assert.equal(harness.app.getMediaSourceCount(), 1, 'and no extra source either');
+
+  // Playback keeps working: the play path only refuses to animate.
+  harness.app.pausePlayback();
+  harness.app.togglePlayPause();
+  assert.equal(primaryAudio(harness).playCalls, 2);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('visualizer: the outgoing source survives a crossfade until it is released', () => {
+  const harness = createSandbox();
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  const [context] = harness.audioContexts;
+  const [analyser] = context.analysers;
+  const firstAudio = primaryAudio(harness);
+  const firstSource = context.mediaElementSources[0];
+
+  const secondAudio = new harness.box.Audio();
+  assert.equal(harness.app.setupVisualizerFor(secondAudio, { keepPrevious: true }), true);
+  assert.equal(firstSource.disconnectCalls, 0, 'the outgoing element stays audible');
+  assert.equal(context.mediaElementSources[1].connectCalls.at(-1), analyser);
+  assert.equal(harness.app.getActiveSourceElement(), secondAudio);
+
+  // The fade is over: release the outgoing element.
+  assert.equal(harness.app.disconnectVisualizerSource(firstAudio), true);
+  assert.equal(firstSource.disconnectCalls, 1);
+  assert.equal(harness.app.disconnectVisualizerSource(firstAudio), true);
+  assert.equal(firstSource.disconnectCalls, 2, 'disconnecting twice is harmless');
+
+  // Re-arming the first element reuses its one source instead of creating another.
+  assert.equal(harness.app.setupVisualizerFor(firstAudio), true);
+  assert.equal(context.mediaElementSources.length, 2);
+  assert.equal(harness.audioContexts.length, 1);
+  assert.equal(harness.app.getActiveSourceElement(), firstAudio);
+  assert.ok(firstSource.connectCalls.length >= 2);
+});
+
+test('visualizer: a browser without Web Audio still plays and paints the baseline', () => {
+  const harness = createSandbox({ audioContext: 'none' });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(primaryAudio(harness).playCalls, 1, 'playback is untouched');
+  assert.equal(harness.app.getAudioGraph(), null);
+  assert.equal(harness.app.getMediaSourceCount(), 0);
+  assert.equal(flushFrames(harness, 1), 0, 'nothing was scheduled to animate');
+  assert.equal(new Set(takeBarHeights(harness)).size, 1);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('visualizer: a refusing AudioContext constructor never breaks playback', () => {
+  const harness = createSandbox({ audioContextThrows: true });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  assert.equal(primaryAudio(harness).playCalls, 1);
+  assert.equal(harness.audioContexts.length, 0);
+  assert.equal(harness.app.getAudioGraph(), null);
+  assert.deepEqual(harness.consoleErrors, []);
+});
+
+test('visualizer: a suspended context is resumed when playback starts', () => {
+  const harness = createSandbox({ audioContextState: 'suspended' });
+  selectFiles(harness, [makeFile('a.mp3', 'audio/mpeg')]);
+  clickRow(harness, 0);
+
+  const [context] = harness.audioContexts;
+  assert.ok(context.resumeCalls >= 1, 'a silent suspended context is woken up');
+  assert.equal(context.state, 'running');
+});
+
+test('visualizer: the canvas is sized from the CSS box on HiDPI screens', () => {
+  const harness = createSandbox();
+  harness.box.devicePixelRatio = 2;
+  const canvas = harness.byId('visualizer');
+  canvas.clientWidth = 200;
+  canvas.clientHeight = 44;
+
+  canvasContext(harness).reset(); // only the frame syncVisualizer draws counts
+  harness.app.syncVisualizer();
+
+  assert.equal(canvas.width, 400);
+  assert.equal(canvas.height, 88);
+  const bars = canvasContext(harness).fillRectCalls;
+  assert.equal(bars.length, 28);
+  for (const bar of bars) {
+    assert.ok(bar.x >= 0 && bar.x + bar.width <= 400, 'bars stay inside the canvas');
+    assert.ok(bar.y >= 0 && bar.y + bar.height <= 88);
+  }
+});
+
+/* =========================================================================
+ * Static contract for the cover art and visualizer wiring
+ * ====================================================================== */
+
+test('js/app.js extracts cover art from the file bytes with the pure parser', () => {
+  assert.match(appSource, /arrayBuffer\(\)/, 'the file bytes are read with arrayBuffer()');
+  assert.match(appSource, /core\.extractCoverArtFromBytes\(/);
+  assert.match(appSource, /\.coverBlob = blob;/, 'the blob is kept on the track');
+  assert.match(appSource, /\.coverUrl = url;/, 'the blob gets an object URL');
+  assert.match(appSource, /coverBlob: track\.coverBlob \|\| null/, 'the record persists the cover');
+  assert.match(appSource, /queueCoverExtraction\(/, 'imports queue a scan');
+  assert.ok(!/FileReader[\s\S]{0,200}readAsDataURL/.test(appSource), 'no data URLs are created');
+});
+
+test('js/app.js draws the visualizer from one audio graph and never decodes audio', () => {
+  assert.ok(!/decodeAudioData/.test(appSource), 'no decodeAudioData anywhere');
+  assert.ok(!/createBufferSource|AudioBufferSourceNode/.test(appSource), 'no buffer sources');
+  assert.match(appSource, /VISUALIZER_FFT_SIZE = 256/);
+  assert.match(appSource, /analyser\.fftSize = VISUALIZER_FFT_SIZE/);
+  assert.match(appSource, /analyser\.connect\(context\.destination\)/);
+  assert.equal((appSource.match(/createMediaElementSource\(/g) || []).length, 1,
+    'one call site for MediaElementSources');
+  assert.equal((appSource.match(/createAnalyser\(/g) || []).length, 1, 'one call site for the analyser');
+  assert.equal((appSource.match(/new Ctor\(\)/g) || []).length, 1, 'one call site for the AudioContext');
+  assert.match(appSource, /var mediaSources = new Map\(\)/, 'sources are keyed by element');
+  assert.match(appSource, /requestAnimationFrame/, 'the bars are drawn on rAF');
+  assert.ok(!/AudioContext[\s\S]{0,80}decodeAudioData/.test(appSource));
 });

@@ -17,7 +17,9 @@
  *   - best-effort Media Session integration and document keyboard shortcuts
  *   - the audio library, persisted in IndexedDB (load on boot, rewrite after a
  *     mutation), the best-effort storage meter and clear-site-data
- * Later tasks add cover art, .m3u, the queue panel UI, sorting and the
+ *   - embedded cover art (ID3v2 APIC / MP4 covr via PlayerCore) and the
+ *     AnalyserNode visualizer
+ * Later tasks add .m3u, the queue panel UI, sorting, reordering/removing and the
  * crossfade.
  */
 (function () {
@@ -35,6 +37,28 @@
 
   /** Give up on a duration probe after this long; the row keeps '--:--'. */
   var PROBE_TIMEOUT_MS = 5000;
+
+  /**
+   * How many files may be scanned for embedded cover art at the same time.
+   * Reading a whole file just to find its picture is best effort: every scan is
+   * queued, never awaited, and never allowed to delay import or playback.
+   */
+  var COVER_CONCURRENCY = 2;
+
+  /** AnalyserNode size for the visualizer (256 -> 128 frequency bins). */
+  var VISUALIZER_FFT_SIZE = 256;
+
+  /** Bars drawn per frame. */
+  var VISUALIZER_BARS = 28;
+
+  /** Music lives in the low bands, so the top of the spectrum is not drawn. */
+  var VISUALIZER_BAND = 0.7;
+
+  /** Bar height (0-1 of the canvas) while nothing is playing: an idle baseline. */
+  var VISUALIZER_IDLE_LEVEL = 0.06;
+
+  /** Bar colour when the theme's --accent cannot be resolved. */
+  var VISUALIZER_FALLBACK_COLOR = '#2f6fed';
 
   /** Shown while a duration is unknown (probing, or the probe failed). */
   var UNKNOWN_DURATION = '--:--';
@@ -119,6 +143,9 @@
   var probesRunning = 0;
   /** True when a probe learned a duration that is not in the stored copy yet. */
   var durationsChanged = false;
+  /** Tracks waiting for a best-effort cover-art scan, and how many are running. */
+  var coverQueue = [];
+  var coverScansRunning = 0;
   var dragDepth = 0;
 
   /**
@@ -136,6 +163,27 @@
 
   /** One entry per audio element that has transport listeners: {el, handlers}. */
   var audioBindings = [];
+
+  /* --- Visualizer bookkeeping ------------------------------------------- */
+
+  /**
+   * The one AudioContext, its one AnalyserNode (fftSize 256, connected to the
+   * destination) and the MediaElementSources created for it.
+   *
+   * A MediaElementSource may only be created ONCE per element, so the sources
+   * are kept in a Map keyed by the element and reused for as long as the page
+   * lives. That is also why only one AudioContext is ever created: a second
+   * context would need a second source for the same element, which throws.
+   */
+  var audioGraph = null; // {context, analyser}
+  var mediaSources = new Map(); // audio element -> MediaElementSourceNode
+  var connectedSourceElements = new Set(); // elements whose source feeds the graph
+  var activeSourceElement = null; // the element currently feeding the analyser
+  var visualizerFrameId = null; // pending requestAnimationFrame handle
+  var visualizerAnimating = false; // true between the first and last frame
+  var visualizerCtx2d = null; // cached canvas 2D context
+  var visualizerAccent = ''; // cached bar colour (resolved from --accent)
+  var visualizerData = null; // reused Uint8Array for getByteFrequencyData
 
   /* --- Library persistence bookkeeping ---------------------------------- */
 
@@ -294,8 +342,10 @@
       }
       state.tracks.push(track);
       stats.added += 1;
-      // Probing is queued, not awaited: rendering must never wait for it.
+      // Probing and cover extraction are queued, not awaited: rendering (and
+      // playback) must never wait for either.
       queueDurationProbe(track);
+      queueCoverExtraction(track);
     }
 
     if (stats.added > 0) {
@@ -448,6 +498,163 @@
     if (record && record.durationEl) {
       record.durationEl.textContent = durationLabel(seconds);
     }
+  }
+
+  /* --- Cover art (best effort, never blocks import or playback) --------- */
+
+  /**
+   * queueCoverExtraction(track) — schedule one embedded-cover scan. Scans run
+   * COVER_CONCURRENCY at a time and finish whenever they finish: the import has
+   * already returned, the playlist is already rendered and playback does not
+   * wait for a byte of it.
+   */
+  function queueCoverExtraction(track) {
+    if (!track || !track.id || track.coverBlob || track.coverUrl) {
+      return;
+    }
+    coverQueue.push(track);
+    drainCoverQueue();
+  }
+
+  function drainCoverQueue() {
+    while (coverScansRunning < COVER_CONCURRENCY && coverQueue.length > 0) {
+      var track = coverQueue.shift();
+      coverScansRunning += 1;
+      extractCoverForTrack(track).then(onCoverScanFinished, onCoverScanFinished);
+    }
+  }
+
+  function onCoverScanFinished() {
+    coverScansRunning -= 1;
+    drainCoverQueue();
+  }
+
+  /**
+   * readTrackBytes(track) — the file's bytes as an ArrayBuffer, or null.
+   * Blob.arrayBuffer() is the modern path; FileReader is the fallback for
+   * browsers that predate it. It never rejects.
+   */
+  function readTrackBytes(track) {
+    var source = track ? track.file || track.blob : null;
+    if (!source) {
+      return Promise.resolve(null);
+    }
+    if (typeof source.arrayBuffer === 'function') {
+      try {
+        var pending = source.arrayBuffer();
+        if (pending && typeof pending.then === 'function') {
+          return pending.then(function (buffer) {
+            return buffer || null;
+          }, function () {
+            return null;
+          });
+        }
+      } catch (error) {
+        /* fall through to FileReader */
+      }
+    }
+    return readBytesWithFileReader(source);
+  }
+
+  function readBytesWithFileReader(source) {
+    if (typeof FileReader !== 'function') {
+      return Promise.resolve(null);
+    }
+    return new Promise(function (resolve) {
+      var reader = null;
+      try {
+        reader = new FileReader();
+      } catch (error) {
+        resolve(null);
+        return;
+      }
+      reader.onload = function () {
+        resolve(reader.result || null);
+      };
+      reader.onerror = function () {
+        resolve(null);
+      };
+      try {
+        reader.readAsArrayBuffer(source);
+      } catch (error) {
+        resolve(null);
+      }
+    });
+  }
+
+  /**
+   * extractCoverForTrack(track) — read the file, hand the bytes to the pure
+   * PlayerCore parser and keep the picture when there is one. Resolves with
+   * true when a cover was applied; it never rejects.
+   */
+  function extractCoverForTrack(track) {
+    if (!track || !track.id) {
+      return Promise.resolve(false);
+    }
+    if (track.coverBlob || track.coverUrl) {
+      return Promise.resolve(false); // already has art (e.g. restored record)
+    }
+    return readTrackBytes(track).then(function (bytes) {
+      var result = null;
+      try {
+        result = core.extractCoverArtFromBytes(bytes);
+      } catch (error) {
+        result = null; // the parser is defensive, but never trust it blindly
+      }
+      if (!result) {
+        return false;
+      }
+      return applyExtractedCover(track, result);
+    }, function () {
+      return false;
+    });
+  }
+
+  /**
+   * applyExtractedCover(track, result) — keep the parsed picture: give it an
+   * object URL, remember it on the track (so saveLibrary() stores coverBlob),
+   * refresh the player bar when it is the current track and repaint the
+   * storage meter. Returns false when the track left the library meanwhile.
+   */
+  function applyExtractedCover(track, result) {
+    var blob = result && result.blob ? result.blob : null;
+    if (!blob) {
+      return false; // no Blob constructor in this browser: nothing to show
+    }
+    if (!blob.type && result.mime) {
+      try {
+        blob = new Blob([blob], { type: result.mime });
+      } catch (error) {
+        /* keep the untyped blob */
+      }
+    }
+
+    // The scan is asynchronous: the track (or the whole library) may be gone.
+    var index = indexOfTrackId(track.id);
+    if (index < 0) {
+      return false;
+    }
+    var current = state.tracks[index];
+
+    var url = createObjectUrl(blob);
+    if (!url) {
+      return false;
+    }
+    if (current.coverUrl) {
+      revokeObjectUrl(current.coverUrl); // replace, never leak the old URL
+    }
+    current.coverBlob = blob;
+    current.coverUrl = url;
+
+    if (current.id === activeTrackId) {
+      updateCoverArt(current);
+      // The lock screen picks the artwork up from coverUrl.
+      updateMediaSessionMetadata(current);
+    }
+
+    refreshStorageMeter(); // the cover counts towards the stored bytes
+    scheduleLibrarySave(); // persist coverBlob with the rest of the record
+    return true;
   }
 
   /* --- Rendering -------------------------------------------------------- */
@@ -961,6 +1168,11 @@
       return;
     }
 
+    // Route the element through the shared analyser first, so the visualizer is
+    // already listening when the audio starts. Best effort: no Web Audio (or a
+    // refused source) must never stop playback.
+    ensureVisualizerFor(audio);
+
     var result = null;
     try {
       result = audio.play();
@@ -1071,7 +1283,10 @@
     updateCoverArt(track);
   }
 
-  /** Cover art is best-effort: T10 fills track.coverUrl, we only display it. */
+  /**
+   * Cover art is best-effort: the extraction queue fills track.coverUrl, this
+   * only paints it (no src = the CSS placeholder shows).
+   */
   function updateCoverArt(track) {
     var img = refs.coverArt;
     if (!img) {
@@ -1134,6 +1349,7 @@
   function updatePlayStateUi() {
     // The OS/lock-screen play state follows the element, not the other way round.
     updateMediaSessionPlaybackState();
+    syncVisualizer();
     var button = refs.playPause;
     if (!button) {
       return;
@@ -1144,6 +1360,479 @@
       button.setAttribute('aria-label', state.isPlaying ? 'Pause' : 'Play');
     }
     button.title = state.isPlaying ? 'Pause' : 'Play';
+  }
+
+  /* --- Visualizer (one AudioContext, one analyser, one source per element) */
+
+  /**
+   * The AudioContext constructor, unprefixed or Safari's old prefixed one.
+   * It is looked up lazily so a browser without Web Audio simply has no
+   * visualizer (playback is never routed through a graph that does not exist).
+   */
+  function audioContextConstructor() {
+    try {
+      if (typeof window === 'undefined' || !window) {
+        return null;
+      }
+      return window.AudioContext || window.webkitAudioContext || null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /** Close a context we refused to use (never leave a stray one running). */
+  function closeAudioContext(context) {
+    if (!context || typeof context.close !== 'function') {
+      return;
+    }
+    try {
+      var pending = context.close();
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(function () {});
+      }
+    } catch (error) {
+      /* already closed */
+    }
+  }
+
+  /**
+   * ensureAudioGraph() -> {context, analyser} | null
+   *
+   * The single AudioContext of the page, created on first use (playback, i.e.
+   * inside a user gesture) together with the single AnalyserNode, which is
+   * connected to the destination once. Both are reused for the whole session.
+   */
+  function ensureAudioGraph() {
+    if (audioGraph) {
+      if (audioGraph.context && audioGraph.context.state !== 'closed') {
+        return audioGraph;
+      }
+      // A closed context can never be revived, and a second AudioContext would
+      // need a second MediaElementSource per element (which throws), so the
+      // visualizer simply stays off and playback carries on untouched.
+      return null;
+    }
+
+    var Ctor = audioContextConstructor();
+    if (typeof Ctor !== 'function') {
+      return null; // no Web Audio: the visualizer stays an idle baseline
+    }
+
+    var context = null;
+    try {
+      context = new Ctor();
+    } catch (error) {
+      return null;
+    }
+    if (!context || typeof context.createAnalyser !== 'function') {
+      closeAudioContext(context);
+      return null;
+    }
+
+    var analyser = null;
+    try {
+      analyser = context.createAnalyser();
+    } catch (error) {
+      analyser = null;
+    }
+    if (!analyser) {
+      closeAudioContext(context);
+      return null;
+    }
+
+    try {
+      analyser.fftSize = VISUALIZER_FFT_SIZE;
+      analyser.smoothingTimeConstant = 0.8;
+    } catch (error) {
+      /* the defaults still draw something */
+    }
+    try {
+      analyser.connect(context.destination);
+    } catch (error) {
+      /* an unconnected analyser is silent; see setupVisualizerFor() */
+    }
+
+    audioGraph = { context: context, analyser: analyser };
+    visualizerData = null;
+    return audioGraph;
+  }
+
+  /** The MediaElementSource for `audioEl`, created at most once per element. */
+  function mediaSourceFor(context, audioEl) {
+    var existing = mediaSources.get(audioEl);
+    if (existing) {
+      return existing;
+    }
+    var source = null;
+    try {
+      source = context.createMediaElementSource(audioEl);
+    } catch (error) {
+      return null; // e.g. already routed by someone else: leave the element be
+    }
+    if (!source) {
+      return null;
+    }
+    mediaSources.set(audioEl, source);
+    return source;
+  }
+
+  /**
+   * disconnectVisualizerSource(audioEl) — send one element's audio back to
+   * nothing (used when a crossfade finishes with the outgoing element).
+   * Disconnecting twice is harmless; only the element's routed state is
+   * cleared, its (single, permanent) MediaElementSource is kept for reuse.
+   */
+  function disconnectVisualizerSource(audioEl) {
+    var source = mediaSources.get(audioEl);
+    if (!source) {
+      return false;
+    }
+    try {
+      source.disconnect();
+    } catch (error) {
+      /* already disconnected */
+    }
+    connectedSourceElements.delete(audioEl);
+    if (activeSourceElement === audioEl) {
+      activeSourceElement = null;
+    }
+    return true;
+  }
+
+  /**
+   * setupVisualizerFor(audioEl, options?) — route `audioEl` through the shared
+   * analyser and draw it.
+   *
+   * The element's MediaElementSource is created once and reused, and every
+   * other element's source is disconnected, so exactly one thing feeds the
+   * analyser at a time. options.keepPrevious keeps the outgoing element
+   * connected (the crossfade needs both elements audible); call
+   * disconnectVisualizerSource(oldEl) when the fade is over.
+   *
+   * Returns true when `audioEl` feeds the analyser. A browser without Web Audio
+   * (or one that refuses the source) returns false and plays normally.
+   */
+  function setupVisualizerFor(audioEl, options) {
+    if (!audioEl) {
+      return false;
+    }
+    var graph = ensureAudioGraph();
+    if (!graph) {
+      return false;
+    }
+    var source = mediaSourceFor(graph.context, audioEl);
+    if (!source) {
+      return false;
+    }
+
+    var previous = activeSourceElement;
+    var keep = options && options.keepPrevious === true ? previous : null;
+    var elements = [];
+    mediaSources.forEach(function (value, element) {
+      elements.push(element);
+    });
+    for (var i = 0; i < elements.length; i += 1) {
+      if (elements[i] !== audioEl && elements[i] !== keep &&
+        connectedSourceElements.has(elements[i])) {
+        disconnectVisualizerSource(elements[i]);
+      }
+    }
+
+    if (connectedSourceElements.has(audioEl)) {
+      // Already feeding the analyser: connecting the same nodes twice would
+      // change nothing, so the element is simply made active again.
+      activeSourceElement = audioEl;
+      resumeAudioContext(graph.context);
+      startVisualizerLoop();
+      return true;
+    }
+
+    try {
+      source.connect(graph.analyser);
+    } catch (error) {
+      // Routed through Web Audio but not connected anywhere would be silent:
+      // wire it straight to the speakers instead.
+      try {
+        source.connect(graph.context.destination);
+      } catch (ignore) {
+        return false;
+      }
+    }
+
+    connectedSourceElements.add(audioEl);
+    activeSourceElement = audioEl;
+    resumeAudioContext(graph.context);
+    startVisualizerLoop();
+    return true;
+  }
+
+  /**
+   * ensureVisualizerFor(audioEl) — the play path: make sure the element that is
+   * about to play is the one feeding the analyser. Waking an element that is
+   * already active never re-disconnects anything (that would silence it).
+   */
+  function ensureVisualizerFor(audioEl) {
+    if (!audioEl) {
+      return false;
+    }
+    if (audioGraph && audioGraph.context.state !== 'closed' && activeSourceElement === audioEl &&
+      mediaSources.has(audioEl)) {
+      resumeAudioContext(audioGraph.context);
+      startVisualizerLoop();
+      return true;
+    }
+    return setupVisualizerFor(audioEl);
+  }
+
+  /** A suspended context is silent: ask it to resume, ignore refusals. */
+  function resumeAudioContext(context) {
+    var ctx = context || (audioGraph ? audioGraph.context : null);
+    if (!ctx || typeof ctx.resume !== 'function') {
+      return;
+    }
+    if (ctx.state && ctx.state !== 'suspended') {
+      return; // running (or an implementation without a usable state)
+    }
+    try {
+      var pending = ctx.resume();
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch(function () {});
+      }
+    } catch (error) {
+      /* autoplay policy said no: playback keeps going, the bars stay idle */
+    }
+  }
+
+  /** True while audio is genuinely coming out of the active element. */
+  function visualizerIsPlaying() {
+    return deriveIsPlaying(activeSourceElement || currentAudio);
+  }
+
+  function visualizerContext() {
+    if (visualizerCtx2d) {
+      return visualizerCtx2d;
+    }
+    var canvas = refs.visualizer;
+    if (!canvas || typeof canvas.getContext !== 'function') {
+      return null;
+    }
+    try {
+      visualizerCtx2d = canvas.getContext('2d') || null;
+    } catch (error) {
+      visualizerCtx2d = null;
+    }
+    return visualizerCtx2d;
+  }
+
+  /** Match the backing store to the CSS box (crisp bars on HiDPI screens). */
+  function syncCanvasBackingStore(canvas) {
+    var dpr = numberOr(typeof window !== 'undefined' ? window.devicePixelRatio : 1, 1);
+    if (!(dpr > 0)) {
+      dpr = 1;
+    }
+    if (dpr > 2) {
+      dpr = 2; // beyond 2x the extra pixels buy nothing
+    }
+    var cssWidth = numberOr(canvas.clientWidth, 0);
+    var cssHeight = numberOr(canvas.clientHeight, 0);
+    var width = numberOr(canvas.width, 0);
+    var height = numberOr(canvas.height, 0);
+    if (cssWidth > 0 && cssHeight > 0) {
+      width = Math.round(cssWidth * dpr);
+      height = Math.round(cssHeight * dpr);
+    }
+    if (!(width > 0)) {
+      width = 180; // the attribute size in index.html
+    }
+    if (!(height > 0)) {
+      height = 56;
+    }
+    if (canvas.width !== width) {
+      canvas.width = width;
+    }
+    if (canvas.height !== height) {
+      canvas.height = height;
+    }
+    return { width: width, height: height, dpr: dpr };
+  }
+
+  /** Resolve the theme accent once per animation burst (not once per frame). */
+  function visualizerBarColor() {
+    if (visualizerAccent) {
+      return visualizerAccent;
+    }
+    var accent = '';
+    try {
+      if (typeof getComputedStyle === 'function' && typeof document !== 'undefined' &&
+        document.documentElement) {
+        accent = String(getComputedStyle(document.documentElement)
+          .getPropertyValue('--accent') || '').trim();
+      }
+    } catch (error) {
+      accent = '';
+    }
+    visualizerAccent = accent || VISUALIZER_FALLBACK_COLOR;
+    return visualizerAccent;
+  }
+
+  /**
+   * readVisualizerLevels(analyser) — one 0-1 value per bar. The lower
+   * VISUALIZER_BAND of the spectrum is averaged so the bars follow the music
+   * instead of flickering on a single bin.
+   */
+  function readVisualizerLevels(analyser) {
+    if (!analyser || typeof analyser.getByteFrequencyData !== 'function') {
+      return null;
+    }
+    var bins = numberOr(analyser.frequencyBinCount, 0);
+    if (!(bins > 0)) {
+      return null;
+    }
+    if (!visualizerData || visualizerData.length !== bins) {
+      try {
+        visualizerData = new Uint8Array(bins);
+      } catch (error) {
+        visualizerData = null;
+        return null;
+      }
+    }
+    try {
+      analyser.getByteFrequencyData(visualizerData);
+    } catch (error) {
+      return null;
+    }
+
+    var bars = Math.min(VISUALIZER_BARS, bins);
+    var usable = Math.max(bars, Math.floor(bins * VISUALIZER_BAND));
+    var levels = [];
+    for (var i = 0; i < bars; i += 1) {
+      var start = Math.floor((i * usable) / bars);
+      var end = Math.max(start + 1, Math.floor(((i + 1) * usable) / bars));
+      var sum = 0;
+      var count = 0;
+      for (var j = start; j < end && j < bins; j += 1) {
+        sum += visualizerData[j];
+        count += 1;
+      }
+      levels.push(count > 0 ? sum / count / 255 : 0);
+    }
+    return levels;
+  }
+
+  /**
+   * drawVisualizer(levels) — paint one frame. `levels` is null for the idle
+   * baseline (all bars at their minimum height). Returns false when the canvas
+   * cannot be drawn on, so the animation loop stops instead of spinning.
+   */
+  function drawVisualizer(levels) {
+    var canvas = refs.visualizer;
+    var ctx = visualizerContext();
+    if (!canvas || !ctx || typeof ctx.fillRect !== 'function') {
+      return false;
+    }
+    var store = syncCanvasBackingStore(canvas);
+    var width = store.width;
+    var height = store.height;
+    var gap = Math.max(1, Math.round(2 * store.dpr));
+    var bars = levels && levels.length ? Math.min(levels.length, VISUALIZER_BARS) : VISUALIZER_BARS;
+    var span = width - gap * (bars - 1);
+    var barWidth = Math.max(1, Math.floor(span / bars));
+    var bottom = Math.max(1, height - gap);
+    var minHeight = Math.max(1, Math.round(height * VISUALIZER_IDLE_LEVEL));
+    if (minHeight > bottom) {
+      minHeight = bottom;
+    }
+
+    if (typeof ctx.clearRect === 'function') {
+      ctx.clearRect(0, 0, width, height);
+    }
+    ctx.fillStyle = visualizerBarColor();
+
+    for (var i = 0; i < bars; i += 1) {
+      var level = levels ? numberOr(levels[i], 0) : 0;
+      if (level < 0) {
+        level = 0;
+      } else if (level > 1) {
+        level = 1;
+      }
+      var barHeight = minHeight + Math.round(level * (bottom - minHeight));
+      var x = i * (barWidth + gap);
+      var visible = Math.min(barWidth, Math.max(1, width - x));
+      ctx.fillRect(x, bottom - barHeight, visible, barHeight);
+    }
+    return true;
+  }
+
+  /** Draw one frame; true when the bars are animating and need another frame. */
+  function drawVisualizerFrame() {
+    if (!visualizerContext()) {
+      return false;
+    }
+    var graph = audioGraph;
+    if (!graph || !visualizerIsPlaying()) {
+      drawVisualizer(null);
+      return false; // idle: one baseline frame, no loop
+    }
+    return drawVisualizer(readVisualizerLevels(graph.analyser));
+  }
+
+  function startVisualizerLoop() {
+    if (!visualizerAnimating) {
+      visualizerAnimating = true;
+      visualizerAccent = ''; // a fresh burst re-reads the theme colour
+    }
+    if (visualizerFrameId !== null) {
+      return false;
+    }
+    var raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null;
+    if (!raf) {
+      drawVisualizerFrame(); // no animation available: one honest frame
+      visualizerAnimating = false;
+      return false;
+    }
+    visualizerFrameId = raf(onVisualizerFrame);
+    return true;
+  }
+
+  function onVisualizerFrame() {
+    visualizerFrameId = null;
+    if (drawVisualizerFrame()) {
+      startVisualizerLoop();
+    } else {
+      visualizerAnimating = false;
+    }
+    return undefined;
+  }
+
+  function stopVisualizerLoop() {
+    visualizerAnimating = false;
+    if (visualizerFrameId === null) {
+      return;
+    }
+    var cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null;
+    if (cancel) {
+      try {
+        cancel(visualizerFrameId);
+      } catch (error) {
+        /* nothing to cancel */
+      }
+    }
+    visualizerFrameId = null;
+  }
+
+  /**
+   * syncVisualizer() — keep the canvas in step with the transport: animate
+   * while audio plays through the analyser, stop the loop and draw the idle
+   * baseline when it does not (paused, stopped, errored, empty, or no Web
+   * Audio at all). Cheap enough to call on every play/pause state change.
+   */
+  function syncVisualizer() {
+    if (audioGraph && visualizerIsPlaying()) {
+      startVisualizerLoop();
+      return;
+    }
+    stopVisualizerLoop();
+    drawVisualizer(null);
   }
 
   /* --- Seek bar, time labels and volume --------------------------------- */
@@ -1649,6 +2338,12 @@
           settled = true;
           if (!ok) {
             reportLibraryFailure(error, 'Your library could not be saved to this browser.');
+          } else {
+            // The bytes are committed now, so the figure the meter showed when
+            // the mutation started (measured before the write landed) is stale.
+            // Re-measuring is best effort and asynchronous: it never delays the
+            // save, playback or the UI.
+            refreshStorageMeter();
           }
           resolve(ok);
         }
@@ -2163,6 +2858,7 @@
     activeTrackId = null;
     failedTrackIds = {};
     probeQueue = []; // in-flight probes finish quietly against a detached track
+    coverQueue = []; // ditto for cover scans: they find the track removed
 
     rebuildShuffledOrder();
     renderPlaylist();
@@ -2980,6 +3676,7 @@
     refs.duration = byId('duration');
     refs.volume = byId('volume');
     refs.mute = byId('mute');
+    refs.visualizer = byId('visualizer');
   }
 
   /**
@@ -3012,8 +3709,8 @@
    *     ran, so booting never writes defaults back.
    *   - #clear-site-data calls clearStoredSettings(): it removes the key and
    *     resets the controls to the defaults without writing them back.
-   *   - Media Session artwork comes from track.coverUrl, so T10 only has to
-   *     call updateMediaSessionMetadata(track) once a cover has been extracted.
+   *   - Media Session artwork comes from track.coverUrl; applyExtractedCover()
+   *     calls updateMediaSessionMetadata(track) when a late cover lands.
    *
    * Library persistence hooks (T9):
    *   - state.tracks is the library; the IndexedDB copy is a mirror. Every
@@ -3025,6 +3722,33 @@
    *   - clearLibrary() empties everything in memory and revokes every object
    *     URL; releaseTrackUrls(track) does the same for a single track (T11).
    *   - refreshStorageMeter() is best effort and never blocks.
+   *
+   * Cover art (best effort, never blocks import or playback):
+   *   - importFiles() queues a scan per file (queueCoverExtraction); extraction
+   *     uses file.arrayBuffer() + PlayerCore.extractCoverArtFromBytes and
+   *     stores coverBlob/coverUrl on the track, so saveLibrary() persists it.
+   *   - updateCoverArt(track) paints #cover-art (no src = the placeholder) and
+   *     updateMediaSessionMetadata(track) forwards the artwork. A late cover
+   *     for the current track refreshes both by itself.
+   *   - Scans run COVER_CONCURRENCY at a time and a track that left the library
+   *     (or a library wiped by clear-site-data) drops its late result.
+   *
+   * Visualizer (one graph for the whole page):
+   *   - setupVisualizerFor(audioEl) routes an element through the one analyser
+   *     (fftSize 256, connected to the destination) and disconnects the sources
+   *     of every other element; call it with {keepPrevious: true} to keep the
+   *     outgoing element audible during a crossfade and
+   *     disconnectVisualizerSource(oldEl) when the fade ends. Calling it again
+   *     for the element that is already connected is a no-op.
+   *   - playAudio() only calls ensureVisualizerFor(), which never disconnects
+   *     the element it is about to play.
+   *   - The AudioContext and AnalyserNode are created once and reused;
+   *     mediaSources is a Map (one source per element, ever) and
+   *     connectedSourceElements tracks what actually feeds the analyser, so a
+   *     closed context simply turns the visualizer off instead of building a
+   *     second context.
+   *   - The bars are drawn on requestAnimationFrame while audio plays and as a
+   *     flat idle baseline when it does not (syncVisualizer()).
    */
   var appApi = {
     state: state,
@@ -3108,7 +3832,29 @@
     onShortcutKeydown: onShortcutKeydown,
     runShortcutAction: runShortcutAction,
     seekBy: seekBy,
-    nudgeVolume: nudgeVolume
+    nudgeVolume: nudgeVolume,
+    // cover art (best effort)
+    queueCoverExtraction: queueCoverExtraction,
+    extractCoverForTrack: extractCoverForTrack,
+    applyExtractedCover: applyExtractedCover,
+    readTrackBytes: readTrackBytes,
+    getCoverQueueLength: function () {
+      return coverQueue.length + coverScansRunning;
+    },
+    // visualizer
+    setupVisualizerFor: setupVisualizerFor,
+    ensureVisualizerFor: ensureVisualizerFor,
+    disconnectVisualizerSource: disconnectVisualizerSource,
+    syncVisualizer: syncVisualizer,
+    getAudioGraph: function () {
+      return audioGraph;
+    },
+    getMediaSourceCount: function () {
+      return mediaSources.size;
+    },
+    getActiveSourceElement: function () {
+      return activeSourceElement;
+    }
   };
 
   function init() {
