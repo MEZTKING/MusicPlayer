@@ -362,6 +362,83 @@ input.visually-hidden:focus-visible + label.button {
 }
 
 /* --------------------------------------------------------------------------
+   Playlist rows
+   -------------------------------------------------------------------------- */
+
+.track-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  cursor: default;
+}
+
+.track-row + .track-row {
+  border-top: 1px solid var(--border);
+}
+
+.track-row:hover {
+  background: var(--surface-2);
+}
+
+.track-row.is-current {
+  background: var(--accent-soft);
+}
+
+.track-row.is-failed .track-title {
+  color: var(--danger);
+}
+
+.track-index {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.track-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.track-title {
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-artist {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-duration {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  justify-self: end;
+}
+
+/* Drop target feedback while OS files are dragged over the page. */
+html.is-dragging-files .playlist-panel {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft) inset;
+}
+
+html.is-dragging-files .playlist-scroll {
+  background: var(--accent-soft);
+}
+
+/* --------------------------------------------------------------------------
    Storage panel
    -------------------------------------------------------------------------- */
 
