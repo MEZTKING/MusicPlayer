@@ -547,6 +547,194 @@ test('every screen is dressed in the look: paper surfaces, one accent, hairlines
   assert.match(css, /html\.is-dragging-files \.playlist-scroll\s*\{[^}]*var\(--accent\)/);
 });
 
+/* =========================================================================
+ * Record Shop Sleeve design contract — the pass-level lock.
+ *
+ * The component-by-component depth of the look is pinned in the tests above
+ * (palette, aliases, vendored fonts, signature rules, the look's discipline).
+ * This block is the contract the owner signed off as one checklist: the
+ * tokens are linked first, every font source stays local, --accent is the
+ * look's vermilion in both themes with the app variables still named, the
+ * sleeve + disc and the playing-row edge with its italic serif number are
+ * pinned, the dark theme and the responsive --player-height survive, and the
+ * design sources are committed while only the generated fixtures stay
+ * ignored. A future restyle cannot silently regress the pass without failing
+ * one of these.
+ * ====================================================================== */
+
+/** The .gitignore patterns as git reads them: comments and blanks dropped. */
+function gitignorePatterns() {
+  return fs
+    .readFileSync(path.join(ROOT, '.gitignore'), 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/(^|\s)#.*$/, '').trim())
+    .filter(Boolean);
+}
+
+/**
+ * Would a repo-relative `relativePath` (forward slashes) be ignored? A
+ * deliberately small evaluator for the simple patterns this repo's
+ * .gitignore uses: `!` negation with last-match-wins, a slash inside the
+ * pattern anchoring it to the root, and `*`, `**`, `?` globs. It reads no
+ * git binary, so it still runs from an exported tree.
+ */
+function isGitIgnored(relativePath) {
+  let ignored = false;
+  for (const raw of gitignorePatterns()) {
+    const negated = raw.startsWith('!');
+    let pattern = negated ? raw.slice(1) : raw;
+    if (pattern.endsWith('/')) pattern = pattern.slice(0, -1);
+    if (!pattern) continue;
+    const anchored = pattern.includes('/');
+    if (pattern.startsWith('/')) pattern = pattern.slice(1);
+    const body = pattern
+      .replace(/[.+^$(){}[\]|\\]/g, '\\$&')
+      .replace(/\*\*/g, '.*')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\?/g, '[^/]');
+    const prefix = anchored ? '^' : '(?:^|/)';
+    if (new RegExp(`${prefix}${body}(?:/|$)`).test(relativePath)) {
+      ignored = !negated;
+    }
+  }
+  return ignored;
+}
+
+test('design contract: index.html links design/tokens.css before css/styles.css', () => {
+  const links = Array.from(html.matchAll(/<link\b[^>]*>/gi), (match) => match[0]);
+  const stylesheets = links.filter((tag) => /rel\s*=\s*["']?stylesheet/i.test(tag));
+  assert.equal(stylesheets.length, 2, 'the app loads exactly its two stylesheets');
+  assert.match(stylesheets[0], /href="design\/tokens\.css"/, 'the design tokens load first');
+  assert.match(stylesheets[1], /href="css\/styles\.css"/, 'the component stylesheet loads second');
+  assert.ok(
+    html.indexOf('href="design/tokens.css"') < html.indexOf('href="css/styles.css"'),
+    'the tokens must be linked before the app stylesheet so the app can consume them'
+  );
+
+  // Both in <head>: nothing renders unstyled and nothing is fetched late.
+  const head = html.slice(0, html.indexOf('</head>'));
+  for (const sheet of ['design/tokens.css', 'css/styles.css']) {
+    assert.ok(head.includes(`href="${sheet}"`), `${sheet} is linked in <head>`);
+  }
+});
+
+test("design contract: --accent is the look's vermilion in both themes, and the app variables stay named", () => {
+  const light = customProps(blockFor(tokens, /:root\s*\{/));
+  const dark = customProps(
+    blockFor(tokens, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{/)
+  );
+  assert.ok(light.size > 0, 'the light palette is declared on :root');
+  assert.ok(dark.size > 0, 'the dark palette is declared in the media block');
+
+  // The vermilion the owner picked: #c23b22 on paper, #e8694f on warm ink.
+  assert.equal(light.get('--color-accent'), '#c23b22', 'the light accent is vermilion');
+  assert.equal(dark.get('--color-accent'), '#e8694f', 'the dark accent stays vermilion');
+
+  // The :root that consumes the tokens still names the variables the app and
+  // the runtime visualizer (which resolves --accent from the cascade) depend
+  // on — and --accent resolves through the token instead of redefining a colour.
+  const appRoot = customProps(blockFor(css, /:root\s*\{/));
+  assert.equal(appRoot.get('--accent'), 'var(--color-accent)',
+    '--accent resolves through the token');
+  for (const name of ['--accent-soft', '--danger', '--player-height']) {
+    assert.ok(appRoot.has(name), `${name} must stay a named custom property`);
+  }
+});
+
+test('design contract: every @font-face url() in the stylesheets is a local relative path', () => {
+  const sheets = [
+    { file: 'design/tokens.css', text: tokens },
+    { file: 'css/styles.css', text: css }
+  ];
+  let urls = 0;
+  for (const sheet of sheets) {
+    for (const face of stripComments(sheet.text).matchAll(/@font-face\s*\{([^}]*)\}/g)) {
+      for (const match of face[1].matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g)) {
+        urls += 1;
+        assert.ok(isLocalRelativeUrl(match[1]),
+          `${sheet.file}: font sources stay local and relative, got ${match[1]}`);
+      }
+    }
+  }
+  assert.ok(urls >= 3, 'the vendored faces declare their sources');
+});
+
+test('design contract: the signature rules are pinned (sleeve + disc, edge, italic number, placeholder)', () => {
+  // The sleeve anchors the disc; the disc is a pseudo element (no new markup).
+  const sleeve = ruleFor(css, /\.cover-frame\s*\{/);
+  assert.ok(sleeve, '.cover-frame is the sleeve');
+  assert.match(sleeve, /position:\s*relative/, 'the sleeve anchors the disc');
+  const disc = ruleFor(css, /\.cover-frame::before\s*\{/);
+  assert.ok(disc, '.cover-frame::before is the vinyl disc');
+  assert.match(disc, /content:/);
+  assert.match(disc, /var\(--color-vinyl-black\)/, 'the disc is vinyl black');
+
+  // The sleeve's placeholder is preserved and an artless cover stays hidden.
+  assert.match(ruleFor(css, /\.cover-frame::after\s*\{/), /content:/,
+    'the sleeve keeps its note placeholder');
+  assert.match(css, /\.cover-art:not\(\[src\]\)\s*\{[^}]*visibility:\s*hidden/,
+    'a cover without a src hides instead of breaking');
+
+  // The playing row: a vermilion left edge carried by var(--accent)...
+  const edge = ruleFor(css, /\.track-row\.is-current::before\s*\{/);
+  assert.ok(edge, '.track-row.is-current::before is the playing edge');
+  assert.match(edge, /content:/);
+  assert.match(edge, /background:\s*var\(--accent\)/, 'the edge is the one accent');
+  assert.match(edge, /(?:inset-inline-start|left):\s*0/, 'the edge hugs the left side');
+
+  // ...and its number goes italic in the display face (never a sans numeral).
+  const currentIndex = ruleFor(css, /\.track-row\.is-current\s+\.track-index\s*\{/);
+  assert.ok(currentIndex, '.is-current .track-index is styled apart');
+  assert.match(currentIndex, /font-style:\s*italic/, 'the playing number is italic');
+  assert.match(ruleFor(css, /\.track-index\s*\{/), /font-family:\s*var\(--font-display\)/,
+    'track numbers are set in the display face');
+});
+
+test('design contract: the dark theme and the responsive --player-height survive the pass', () => {
+  // The dark theme is one media block over the same tokens: no manual toggle.
+  assert.match(tokens, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{/,
+    'the dark palette is a prefers-color-scheme override');
+  const light = customProps(blockFor(tokens, /:root\s*\{/));
+  const dark = customProps(
+    blockFor(tokens, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{/)
+  );
+  assert.notEqual(light.get('--color-background'), dark.get('--color-background'),
+    'the dark block really overrides the palette');
+  assert.notEqual(light.get('--color-accent'), dark.get('--color-accent'),
+    'the accent shifts to its dark value');
+
+  // The reserved space above the fixed bar: the desktop default plus the
+  // narrow-viewport override that the queue panel and body padding derive from.
+  const appRoot = customProps(blockFor(css, /:root\s*\{/));
+  assert.equal(appRoot.get('--player-height'), '132px', 'the desktop player height');
+  const narrow = customProps(blockFor(css, /@media\s*\(max-width:\s*820px\)\s*\{\s*:root\s*\{/));
+  assert.equal(narrow.get('--player-height'), '210px',
+    'the narrow viewport overrides --player-height');
+});
+
+test('design contract: the design sources are committed and only test/fixtures/ stays ignored', () => {
+  // The generated fixtures stay un-committable: they are regenerated on demand.
+  const { FIXTURES } = require(path.join(ROOT, 'scripts', 'make-fixtures.js'));
+  assert.ok(FIXTURES.length > 0, 'the generator ships its fixture set');
+  for (const spec of FIXTURES) {
+    assert.ok(isGitIgnored(`test/fixtures/${spec.file}`),
+      `test/fixtures/${spec.file} must stay gitignored`);
+  }
+  assert.ok(isGitIgnored('test/fixtures'), 'the fixtures directory itself is ignored');
+
+  // Everything the look needs is committed source, not ignored output.
+  const designFiles = ['design/DESIGN.md', 'design/tokens.css'];
+  const fontFiles = fs
+    .readdirSync(path.join(ROOT, 'fonts'))
+    .map((file) => `fonts/${file}`);
+  assert.ok(fontFiles.length >= 4, 'the vendored faces and their licences ship in fonts/');
+  for (const file of [...designFiles, ...fontFiles]) {
+    assert.ok(fs.existsSync(path.join(ROOT, file)), `${file} exists`);
+    assert.ok(!isGitIgnored(file),
+      `${file} must not be gitignored — the design sources are committed`);
+  }
+});
+
 
 test('#empty-state is present and visible on load', () => {
   const tag = (html.match(/<p[^>]*\sid="empty-state"[^>]*>/i) || [])[0];

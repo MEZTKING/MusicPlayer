@@ -114,24 +114,31 @@ Notes:
 - `Clear site data` removes the library, the settings and the database and
   resets the UI.
 
-**Look — "Record Shop Sleeve"**
-- The design source of truth is `design/DESIGN.md` + `design/tokens.css`, which
-  `index.html` links **before** `css/styles.css`. Every colour, typeface and
-  corner radius in the app comes from the tokens file: warm paper neutrals, one
-  vermilion accent (the palette table lives in `design/DESIGN.md`), hairline warm
-  borders and a single 4px radius.
-- Both themes come from that one file: dark mode follows
-  `prefers-color-scheme` (there is no manual toggle), swapping paper for warm
-  ink while the accent hue and all layout stay identical.
-- Type is **Fraunces** for display copy (app title, now-playing title, panel and
-  queue titles, the empty state, track numbers) and **Instrument Sans** for
-  everything else, both vendored as `.woff2` under `fonts/` (with their OFL
-  licences) — nothing is fetched from a CDN, so the page renders identically
-  offline and from `file://`.
-- The signature detail: the cover art sits in a paper sleeve with a **vinyl disc
-  peeking out from behind it** (a CSS pseudo element with grooves, a vermilion
-  label and a spindle hole; it turns while a track plays), and **the playing row
-  gets a vermilion left edge with its track number set in italic Fraunces**.
+---
+
+## Look & feel — "Record Shop Sleeve"
+
+Warm, unhurried and tactile — flipping through a crate in a well-loved record
+shop. The design source of truth is `design/DESIGN.md` + `design/tokens.css`,
+which `index.html` links **before** `css/styles.css`. Every colour, typeface and
+corner radius in the app comes from the tokens file: **warm paper neutrals** with
+**one vermilion accent** (the palette table lives in `design/DESIGN.md`),
+hairline warm borders and a single 4px radius — never a cool grey, a second
+accent hue or a drop shadow.
+
+- Both themes come from that one file: dark mode follows `prefers-color-scheme`
+  (there is **no manual toggle**), swapping paper for warm ink while the accent
+  hue and all layout stay identical.
+- Type is **Fraunces** for display copy (app title, now-playing title, panel
+  and queue titles, the empty state, track numbers) and **Instrument Sans** for
+  everything else, both vendored as `.woff2` under `fonts/` with their OFL
+  licences — **no CDN**, so the app stays fully offline and renders identically
+  from `file://`.
+- The signature detail: the cover art sits in a paper sleeve with a **vinyl
+  disc peeking out from behind it** (a CSS pseudo element with grooves, a
+  vermilion label and a spindle hole; it turns while a track plays), and **the
+  playing row gets a vermilion left edge with its track number set in italic
+  Fraunces**.
 - The layout works from phone widths up.
 
 ---
@@ -275,7 +282,13 @@ node --test test/app-contract.test.js
   colour, the fonts are vendored `.woff2` (no CDN), the sleeve + vinyl disc and
   the playing-row vermilion edge with its italic serif number are kept, and the
   look's discipline holds (one accent, no shadows, gradients only on the cover
-  art, nothing rounding past 4px but the disc).
+  art, nothing rounding past 4px but the disc). A dedicated **Record Shop Sleeve
+  design contract** block re-asserts the pass-level checklist as one gate —
+  tokens first, every `@font-face` source local, the vermilion `--accent` in
+  both themes with `--accent-soft`/`--danger`/`--player-height` still named,
+  the signature rules, the `prefers-color-scheme` dark override, the responsive
+  `--player-height` — and that `design/` and `fonts/` are committed source
+  while only the generated `test/fixtures/` is gitignored.
 - `test/app-contract.test.js` — drives `js/app.js` in a dependency-free fake DOM
   (with fake `Audio`, IndexedDB, `localStorage`, Media Session, timers and Web
   Audio) through import, playback, seek/volume, shuffle/repeat, the play queue,
@@ -424,6 +437,9 @@ then `node scripts/make-fixtures.js` for the four sample WAVs.
       no drop shadows and no gradients outside the cover art.
 - [ ] At a 375 px-wide viewport the player bar and playlist remain usable with no
       horizontal scrolling.
+- [ ] `Compact` still tightens the rows (shorter padding, smaller type) in both
+      themes, and the density resets to comfortable after a reload (session-only,
+      by design).
 - [ ] Reduced-motion OS settings do not break the layout or playback (the disc
       does not spin; rows and hovers snap instead of fading).
 
