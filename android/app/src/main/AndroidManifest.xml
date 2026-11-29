@@ -5,19 +5,25 @@
          the app itself makes no other network calls. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- The launcher icon is the adaptive icon in mipmap-anydpi-v26: the web
+         page's own music-note glyph on the accent colour, no PNG bitmaps
+         (minSdk 26 always supports adaptive icons). The theme is the token-copied
+         day theme; values-night/themes.xml supplies the dark one. -->
     <application
         android:label="Music Player"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.MusicPlayer"
         android:allowBackup="true"
         android:supportsRtl="true">
 
-        <!-- The launcher activity is the WebView. configChanges keeps a rotation
-             or a hardware keyboard appearing from destroying the WebView — and
-             with it any pending picker callback — mid-flight. -->
+        <!-- The launcher activity is the WebView. It inherits the application
+             label ("Music Player"). configChanges keeps a rotation or a hardware
+             keyboard appearing from destroying the WebView — and with it any
+             pending picker callback — mid-flight. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="Music Player"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

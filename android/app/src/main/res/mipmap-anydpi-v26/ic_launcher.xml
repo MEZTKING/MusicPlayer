@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Launcher icon: one adaptive icon built from the accent background and the
+     page's music-note foreground, so no PNG bitmaps are needed at all. It lives
+     in mipmap-anydpi-v26, the normal home of an adaptive icon: minSdk is 26, so
+     every device this app installs on supports adaptive icons and no PNG
+     fallback bitmaps exist (the -v26 qualifier only expresses that minimum; the
+     resource is the only icon of either shape). The monochrome layer is the
+     same glyph, used by themed (monochrome) launcher icons. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

@@ -23,6 +23,11 @@ android/build/
 android/app/build/
 android/local.properties
 
+# Release signing key and its passwords: generated on the build machine by
+# scripts/make-android-keystore.js, a secret, never committed.
+android/keystore/
+android/keystore.properties
+
 # Electron wrapper: generated web copy, installed dependencies, local builds
 desktop/www/
 desktop/node_modules/

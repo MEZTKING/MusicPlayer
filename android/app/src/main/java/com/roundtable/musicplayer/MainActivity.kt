@@ -19,6 +19,11 @@
  * returns one Uri and a clip-data multi selection alike. No hand-built intent,
  * no isMultiple(). Every path — pick, cancel, launch failure, a superseded
  * request — resolves the pending callback exactly once.
+ *
+ * The other native behaviour is the system Back gesture: Back closes the play
+ * queue panel when it is open (the page owns that panel) and only otherwise
+ * leaves the app, so one Back press never throws away a queue the user is
+ * looking at.
  */
 
 package com.roundtable.musicplayer
@@ -28,9 +33,12 @@ import android.app.Activity
 import android.content.Intent
 import android.content.res.AssetManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.TypedValue
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.webkit.MimeTypeMap
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -39,6 +47,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.webkit.WebViewAssetLoader
@@ -74,6 +83,7 @@ class MainActivity : ComponentActivity() {
         }
         webView = buildWebView()
         setContentView(webView)
+        registerSystemBackHandler()
         Log.i(TAG, "loading $WEB_APP_URL")
         webView.loadUrl(WEB_APP_URL)
     }
@@ -83,6 +93,28 @@ class MainActivity : ComponentActivity() {
         // longer deliver (the documented cancel path for a destroyed activity).
         resolvePendingFileChooser(null)
         super.onDestroy()
+    }
+
+    /**
+     * System Back: first closes the play queue panel if the page has it open,
+     * and only otherwise leaves the app.
+     *
+     * The queue panel belongs to the page (it is the same panel the browser
+     * build shows), so the wrapper asks the page instead of guessing: a tiny
+     * script closes the panel only when it is open and reports whether it did.
+     * The page's own public API is used — no copy of the page's logic lives
+     * here, and the web app is not modified. Anything other than a literal
+     * `true` (no page yet, page not initialised, script failure) leaves the
+     * app, so Back can never get stuck doing nothing.
+     */
+    private fun registerSystemBackHandler() {
+        onBackPressedDispatcher.addCallback(this) {
+            webView.evaluateJavascript(BACK_SCRIPT) { handled ->
+                if (handled != "true") {
+                    finish()
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -101,6 +133,16 @@ class MainActivity : ComponentActivity() {
         // which is exactly why the assets are served over appassets https.
         view.settings.javaScriptEnabled = true
         view.settings.domStorageEnabled = true
+        // The WebView paints its own (white) background until the page has
+        // painted; give it the theme's window colour so launching in dark mode
+        // never flashes white.
+        val windowBackground = TypedValue()
+        if (theme.resolveAttribute(android.R.attr.windowBackground, windowBackground, true) &&
+            windowBackground.type >= TypedValue.TYPE_FIRST_COLOR_INT &&
+            windowBackground.type <= TypedValue.TYPE_LAST_COLOR_INT
+        ) {
+            view.setBackgroundColor(windowBackground.data)
+        }
         view.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
                 assetLoader.shouldInterceptRequest(request.url)
@@ -112,8 +154,40 @@ class MainActivity : ComponentActivity() {
                 params: FileChooserParams
             ): Boolean = openSystemPicker(callback, params)
         }
+        fitInsideSystemBars(view)
         return view
     }
+
+    /**
+     * Keeps the page inside the status and navigation bars.
+     *
+     * Android 15 draws every app that targets SDK 35 edge to edge, so without
+     * this the page header would sit under the clock and the fixed player bar
+     * under the gesture bar. The system-bar insets are applied as padding on the
+     * WebView and left unconsumed, so the window keeps its normal behaviour for
+     * the keyboard.
+     */
+    private fun fitInsideSystemBars(view: WebView) {
+        view.setOnApplyWindowInsetsListener { target, insets ->
+            val edges = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                intArrayOf(bars.left, bars.top, bars.right, bars.bottom)
+            } else {
+                legacySystemBarInsets(insets)
+            }
+            target.setPadding(edges[0], edges[1], edges[2], edges[3])
+            insets
+        }
+    }
+
+    /** System-bar insets below API 30, where the typed accessors do not exist. */
+    @Suppress("DEPRECATION")
+    private fun legacySystemBarInsets(insets: WindowInsets): IntArray = intArrayOf(
+        insets.systemWindowInsetLeft,
+        insets.systemWindowInsetTop,
+        insets.systemWindowInsetRight,
+        insets.systemWindowInsetBottom
+    )
 
     /**
      * Shows the phone's picker for a page <input type="file">. The intent comes
@@ -135,8 +209,18 @@ class MainActivity : ComponentActivity() {
             true
         } catch (error: Exception) {
             Log.w(TAG, "onShowFileChooser: no picker to launch", error)
-            pendingFileChooser = null
-            callback.onReceiveValue(null)
+            // No picker to show, so the page input is reset with
+            // onReceiveValue(null) — exactly once, whichever call failed.
+            if (pendingFileChooser === callback) {
+                // launch() failed after the callback was stored: drop it here.
+                resolvePendingFileChooser(null)
+            } else {
+                // createIntent() itself failed, so the callback was never
+                // stored and no other path can ever resolve it.
+                pendingFileChooser = null
+                callback.onReceiveValue(null)
+            }
+            // The WebView treats the request as unhandled.
             false
         }
     }
@@ -178,6 +262,22 @@ class MainActivity : ComponentActivity() {
 
         /** The WebViewAssetLoader route that serves those assets. */
         private const val ASSETS_PREFIX = "/assets/"
+
+        /**
+         * The Back script: closes the queue panel through the page's own public
+         * API (`MusicPlayerApp.isQueuePanelOpen/setQueuePanelOpen`) and returns
+         * true only when it actually closed it. Wrapped in an IIFE so the
+         * WebView hands back one JSON value ("true"/"false"/"null").
+         */
+        private const val BACK_SCRIPT = """(function () {
+  var app = window.MusicPlayerApp;
+  if (!app) { return false; }
+  if (typeof app.isQueuePanelOpen !== 'function') { return false; }
+  if (typeof app.setQueuePanelOpen !== 'function') { return false; }
+  if (!app.isQueuePanelOpen()) { return false; }
+  app.setQueuePanelOpen(false);
+  return true;
+})()"""
     }
 }
 

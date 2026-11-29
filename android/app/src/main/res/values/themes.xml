@@ -1,7 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Skeleton launch theme; the token-copied palette arrives with the icon
-         and night-variant polish pass. No AppCompat parent: the app is one
-         code-built WebView. -->
-    <style name="Theme.MusicPlayer" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!--
+      The only coloured thing the wrapper shows before the WebView paints: the
+      window background during the cold-start frame. Its value is a copy of a
+      design token, not a new colour: #f4ede0 is the background token from
+      design/tokens.css (light) and #c23b22 is the accent token. The night
+      variant in values-night/themes.xml carries the dark tokens (#1c1713 /
+      #e8694f).
+
+      No AppCompat parent and no action bar: the app is one code-built WebView.
+
+      The navigation bar is deliberately left to the system: giving it the paper
+      colour needs light navigation-bar glyphs, which are API 27 while minSdk is
+      26, and light glyphs on pale paper would be unreadable. On Android 15 the
+      page is drawn edge to edge anyway (MainActivity pads the WebView by the
+      system-bar insets instead).
+    -->
+    <style name="Theme.MusicPlayer" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- Design token: background (light). -->
+        <item name="android:windowBackground">#f4ede0</item>
+        <!-- The status bar continues the same paper so there is no white (or
+             black) flash above the page either, with dark glyphs on it. -->
+        <item name="android:statusBarColor">#f4ede0</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <!-- Design token: accent (light) — the one accent, used by any
+             framework widget (the system file picker keeps its own theme). -->
+        <item name="android:colorAccent">#c23b22</item>
+    </style>
+
 </resources>

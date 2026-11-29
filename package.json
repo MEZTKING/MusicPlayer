@@ -8,6 +8,7 @@
     "fixtures": "node scripts/make-fixtures.js",
     "sync:web": "node scripts/sync-web.js all",
     "build:android": "node scripts/sync-web.js all && cd android && ./gradlew assembleDebug && mkdir -p ../dist && cp app/build/outputs/apk/debug/app-debug.apk ../dist/MusicPlayer-debug.apk",
+    "build:android:release": "node scripts/sync-web.js all && node scripts/make-android-keystore.js && cd android && ./gradlew assembleRelease && mkdir -p ../dist && cp app/build/outputs/apk/release/app-release.apk ../dist/MusicPlayer-release.apk",
     "build:windows": "node scripts/sync-web.js desktop && cd desktop && npm ci && npm run build && cd .. && node scripts/zip-dir.js dist/electron/win-unpacked dist/MusicPlayer-windows-x64.zip MusicPlayer-windows-x64"
   },
   "engines": {

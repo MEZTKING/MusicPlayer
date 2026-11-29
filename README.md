@@ -305,6 +305,81 @@ checklist below uses. They are generated on demand and are **not** committed
 (`test/fixtures/` is in `.gitignore`); the test suite also generates them
 itself. Options: `--out DIR` (write elsewhere) and `--help`.
 
+### Android wrapper — what was checked on this machine
+
+Every line below was run here; none of it is a guess.
+
+**Built.** `cd android && ./gradlew clean assembleDebug` compiled the Kotlin
+from an empty build directory, and `rm -rf android/app/src/main/assets &&
+npm run build:android` then re-copied the twelve web files
+(`node scripts/sync-web.js all`) and wrote `dist/MusicPlayer-debug.apk`. The
+debug APK is signed with the standard debug key; `npm run build:android:release`
+also builds and signs `dist/MusicPlayer-release.apk` with the generated key
+(`apksigner verify` reports `CN=Music Player` for the release APK).
+
+**Inspected in the APK itself** (`aapt`, `apksigner` and python's `zipfile`):
+applicationId `com.roundtable.musicplayer`, label `Music Player`, minSdk 26,
+targetSdk 35, the `INTERNET` permission, an exported launcher activity with
+`configChanges` covering orientation/screenSize/screenLayout/keyboardHidden, the
+adaptive launcher icon (no PNGs), the day **and** night `Theme.MusicPlayer` with
+the token background/accent colours, and `assets/index.html` plus the whole
+`assets/css/`, `assets/js/`, `assets/design/` and `assets/fonts/` trees —
+byte-identical to the web sources, the three `.woff2` fonts included. The
+compiled `classes*.dex` contains the appassets URL, `WebViewAssetLoader`,
+`onShowFileChooser`, `createIntent`, `parseResult` and `font/woff2` (a string
+scan of the dex, not a run of it).
+
+**Two checks that run wrapper code outside the phone** (both in headless Chrome
+here; neither is the Android WebView):
+
+- the extension → Content-Type map was parsed out of `MainActivity.kt` and the
+  APK's own assets were served at `/assets/` with it in Chrome: the page boots,
+  Fraunces and Instrument Sans load from the `.woff2` files as `font/woff2`,
+  nothing 404s and there are no console errors — so the map is sufficient for
+  the app to look right, assuming the WebView accepts it;
+- the exact `BACK_SCRIPT` string in `MainActivity.kt` was evaluated against the
+  real page: it reports `false` with the queue panel closed, `true` and actually
+  closes the panel with it open (resetting `aria-expanded`), reports `false`
+  when `MusicPlayerApp` is missing, and leaves the page interactive.
+
+**Not verified on a device — this machine has no Android device or emulator.**
+The SDK here has no `emulator/` and no `system-images/`, there is no `/dev/kvm`
+and the CPU exposes no virtualisation extensions, so an AVD cannot boot, and
+`adb devices` lists nothing. **The APK was never installed or started:** there
+is no logcat line from this app, so the launch below is unproven. These
+behaviours should be checked by installing `dist/MusicPlayer-debug.apk` on a
+phone:
+
+- that the app launches and the page loads from
+  `https://appassets.androidplatform.net/assets/index.html` with no crash;
+- that the `.woff2` fonts are served with the right content type (i.e. the
+  headings really render in Fraunces) — the extension map that does this
+  (`font/woff2`) is in the built code, but only a device proves the WebView
+  accepts it;
+- that importing audio, playing it, and closing/reopening the app keeps the
+  library (IndexedDB on the appassets origin) and the settings;
+- that tapping `Add files` opens the phone's file picker, that cancelling it
+  leaves the page usable and a second tap opens the picker again;
+- that picking several files at once imports all of them (the native
+  multiple-selection path);
+- that a rotation or the keyboard appearing does not reload the page or cancel
+  a picker;
+- that the system Back press closes the queue panel first and only leaves the
+  app on the second press (the page-side script it runs was checked in Chrome;
+  the Android Back dispatch itself was not);
+- that the page sits inside the status bar and above the gesture bar — the
+  wrapper pads the WebView by the system-bar insets (Android 15 forces
+  edge-to-edge for apps targeting SDK 35), which only a device can show.
+
+Known v1 limits of the Android app (deliberate, not bugs): there is no
+foreground service, wake lock or media notification, so playback can be stopped
+when the screen turns off or the app leaves the foreground — the wrapper does
+not itself pause the page, Android is simply free to freeze the process.
+`Add folder` opens the same multi-audio picker (no folder picking), `Export
+.m3u` does nothing (the WebView has no download handler), and `Import .m3u` may
+show no files on phones whose file provider reports an unexpected MIME type for
+`.m3u`.
+
 ---
 
 ## Manual browser smoke checklist

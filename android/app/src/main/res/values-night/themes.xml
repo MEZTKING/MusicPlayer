@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!--
+      Night variant of Theme.MusicPlayer, so launching in dark mode shows the
+      dark paper instead of a white flash. Values are token copies from
+      design/tokens.css: #1c1713 is the background token (dark) and #e8694f is
+      the accent token (dark). The dark parent theme also gives the window the
+      matching default text/scrollbar colours.
+
+      Like the day variant, the navigation bar is left to the system — see the
+      comment in values/themes.xml.
+    -->
+    <style name="Theme.MusicPlayer" parent="android:Theme.Material.NoActionBar">
+        <!-- Design token: background (dark). -->
+        <item name="android:windowBackground">#1c1713</item>
+        <item name="android:statusBarColor">#1c1713</item>
+        <!-- Light glyphs on the ink status bar. -->
+        <item name="android:windowLightStatusBar">false</item>
+        <!-- Design token: accent (dark). -->
+        <item name="android:colorAccent">#e8694f</item>
+    </style>
+
+</resources>

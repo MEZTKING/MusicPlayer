@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive icon background: the one accent colour, copied from design/tokens.css
+  (the light accent token, #c23b22) — the same pairing the web page's inline
+  favicon uses. A flat shape, no gradient (the design allows gradients on cover
+  art only).
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#c23b22" />
+</shape>
