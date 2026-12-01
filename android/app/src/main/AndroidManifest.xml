@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The WebView serves the web app from the appassets origin over https;
-         the app itself makes no other network calls. -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- No permissions are declared. In particular the app does not ask for
+         INTERNET: the WebView loads only the bundled web app, because every
+         request to the appassets origin is answered from this APK's assets by
+         WebViewAssetLoader (a missing file is a 404, never a network fetch),
+         and an outside https: link is handed to the phone's browser by
+         UrlPolicy instead of being loaded here. Nothing in this app loads a
+         remote address, so it needs no network access at all. -->
 
     <!-- The launcher icon is the adaptive icon in mipmap-anydpi-v26: the web
          page's own music-note glyph on the accent colour, no PNG bitmaps
