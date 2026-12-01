@@ -27,6 +27,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const childProcess = require('node:child_process');
+const { symlinkOrSkip } = require('./helpers/symlink-or-skip.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const SYNC_SCRIPT = path.join(ROOT, 'scripts', 'sync-web.js');
@@ -125,23 +126,6 @@ function runSync(args, cwd) {
     output: (result.stdout || '') + (result.stderr || '')
   };
 }
-
-/**
- * True when this platform lets the test create symlinks (Linux always can;
- * Windows needs developer mode). The stale-symlink contracts are skipped, not
- * failed, where symlinks cannot be made.
- */
-const SYMLINKS_OK = (() => {
-  const probe = tempCopyDir();
-  try {
-    fs.symlinkSync('nowhere', path.join(probe, 'probe-link'));
-    return fs.lstatSync(path.join(probe, 'probe-link')).isSymbolicLink();
-  } catch (error) {
-    return false;
-  } finally {
-    fs.rmSync(probe, { recursive: true, force: true });
-  }
-})();
 
 /* -------------------------------------------------------------------------
  * The whitelist
@@ -363,12 +347,11 @@ test('sync: --check exits 0 in sync and 1 naming the file otherwise, without wri
  * ---------------------------------------------------------------------- */
 
 test('sync: a dangling symlink in the target is named by --check and removed by a sync, never followed', (t) => {
-  if (!SYMLINKS_OK) return t.skip('this platform cannot create symlinks');
   const dir = tempCopyDir();
   try {
     syncWeb.syncTarget(dir);
-    fs.symlinkSync(path.join(dir, 'js', 'nowhere-at-all.js'), path.join(dir, 'js', 'dangling.js'));
-    fs.symlinkSync('no-such-directory-either', path.join(dir, 'stale-root-link'));
+    if (!symlinkOrSkip(t, path.join(dir, 'js', 'nowhere-at-all.js'), path.join(dir, 'js', 'dangling.js'))) return;
+    if (!symlinkOrSkip(t, 'no-such-directory-either', path.join(dir, 'stale-root-link'))) return;
 
     // The snapshot lists the dead links like any other leaf instead of
     // throwing ENOENT on them (the old walker statSync'd every entry).
@@ -399,13 +382,12 @@ test('sync: a dangling symlink in the target is named by --check and removed by 
 });
 
 test('sync: a symlink leading out of the target is one stale entry, and a sync never follows it', (t) => {
-  if (!SYMLINKS_OK) return t.skip('this platform cannot create symlinks');
   const outside = tempCopyDir();
   const dir = tempCopyDir();
   try {
     fs.writeFileSync(path.join(outside, 'keep-me.txt'), 'a real file outside the sync target');
     syncWeb.syncTarget(dir);
-    fs.symlinkSync(outside, path.join(dir, 'fonts', 'escape-hatch'));
+    if (!symlinkOrSkip(t, outside, path.join(dir, 'fonts', 'escape-hatch'))) return;
 
     // The symlink itself is the leaf entry; the walker must not descend into
     // the directory it names and list that directory's files as target files.
@@ -434,12 +416,11 @@ test('sync: a symlink leading out of the target is one stale entry, and a sync n
 });
 
 test('sync: a symlink standing in for a copied file is a difference even when its bytes match', (t) => {
-  if (!SYMLINKS_OK) return t.skip('this platform cannot create symlinks');
   const dir = tempCopyDir();
   try {
     syncWeb.syncTarget(dir);
     fs.rmSync(path.join(dir, 'js', 'app.js'));
-    fs.symlinkSync(path.join(ROOT, 'js', 'app.js'), path.join(dir, 'js', 'app.js'));
+    if (!symlinkOrSkip(t, path.join(ROOT, 'js', 'app.js'), path.join(dir, 'js', 'app.js'))) return;
 
     // Reading through the link compares equal, so only the file-type check
     // can catch it: a generated copy is made of plain regular files.
@@ -464,12 +445,11 @@ test('sync: a symlink standing in for a copied file is a difference even when it
 });
 
 test('sync: a dangling symlink among the web sources fails loudly and copies nothing', (t) => {
-  if (!SYMLINKS_OK) return t.skip('this platform cannot create symlinks');
   const decoy = path.join(ROOT, 'fonts', DECOY);
   const dir = tempCopyDir();
   try {
     fs.writeFileSync(path.join(dir, 'sentinel.txt'), 'must survive a refused sync');
-    fs.symlinkSync(path.join(ROOT, 'fonts', 'no-such-file-at-all'), decoy);
+    if (!symlinkOrSkip(t, path.join(ROOT, 'fonts', 'no-such-file-at-all'), decoy)) return;
 
     // A broken source must be refused with a message that names it — not a
     // bare ENOENT — and never silently skipped: the app could reference it.
@@ -952,9 +932,8 @@ test('zip: non-ASCII entry names and unsafe paths are refused, never written', (
   assert.throws(() => zipDir.assertEntryName('back\\slash.txt'), /backslash/);
   assert.throws(() => zipDir.normalizeRootFolder('   '), /root folder name is required/);
 
-  if (SYMLINKS_OK) {
-    const linked = path.join(root, 'link-to-nothing');
-    fs.symlinkSync(path.join(root, 'missing-target'), linked);
+  const linked = path.join(root, 'link-to-nothing');
+  if (symlinkOrSkip(t, path.join(root, 'missing-target'), linked)) {
     const symlinked = runZip([root, output, 'MusicPlayer-windows-x64']);
     assert.equal(symlinked.status, 1, 'a symlink in the tree exits 1');
     assert.match(symlinked.stderr, /refusing to zip a symlink/);

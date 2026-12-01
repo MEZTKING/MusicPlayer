@@ -568,9 +568,11 @@ function resolveTargetDir(options, targetName) {
   return path.join(ROOT, target.dir);
 }
 
+const shownPath = (p) => p.split(path.sep).join('/');
+
 function displayPath(target) {
   const relative = path.relative(ROOT, target);
-  return relative && relative.split(path.sep).indexOf('..') === -1 ? relative : target;
+  return shownPath(relative && relative.split(path.sep).indexOf('..') === -1 ? relative : target);
 }
 
 /** Report one synced target: what changed, and what was stale. */

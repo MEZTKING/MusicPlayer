@@ -13,8 +13,10 @@
     "build": "electron-builder --win --x64 --dir"
   },
   "devDependencies": {
+    "@electron/packager": "18.4.4",
     "electron": "^45.0.0",
-    "electron-builder": "^26.0.0"
+    "electron-builder": "^26.0.0",
+    "resedit": "2.0.3"
   },
   "build": {
     "appId": "com.roundtable.musicplayer",

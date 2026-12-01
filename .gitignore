@@ -32,3 +32,20 @@ android/keystore.properties
 desktop/www/
 desktop/node_modules/
 desktop/dist/
+
+# Windows release (`npm run package:win`): the unpackaged Electron tree under
+# desktop/out/ and the zip under release/, both rebuilt from scratch each run
+desktop/out/
+release/
+
+# Signing material stays on its owner's machine, wherever it is made
+*.jks
+*.keystore
+keystore.properties
+node_modules
+.vite
+coverage
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store

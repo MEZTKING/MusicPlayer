@@ -231,9 +231,11 @@ function parseArgs(argv) {
   return options;
 }
 
+const shownPath = (p) => p.split(path.sep).join('/');
+
 function displayPath(target) {
   const relative = path.relative(ROOT, target);
-  return relative && relative.indexOf('..') !== 0 ? relative : target;
+  return shownPath(relative && relative.indexOf('..') !== 0 ? relative : target);
 }
 
 /** main(argv) -> exit code (0 ok, 1 usage/IO error). */
