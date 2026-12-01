@@ -41,6 +41,176 @@ Notes:
 
 ---
 
+## Install on Windows
+
+The Windows app is the same player in its own window, with the library kept on
+the PC between launches. There is no download page: you build the zip on a
+computer yourself, or get it directly from the person who built it.
+
+**What you need:** Windows 10 or 11, 64-bit.
+
+### Step 1 — build the zip (once)
+
+On a computer with Node.js 20.6 or later installed (see `engines` in
+`package.json`), open a terminal in the project folder and run these three
+commands, one after the other:
+
+1. `npm --prefix desktop ci` — installs the Windows packager and Electron. This
+   is the step that needs the internet, the first time only.
+2. `npm run package:win` — copies the player, builds the app and writes the zip.
+3. `npm run verify:win-zip` — checks the zip. Every line it prints should say
+   `PASS`; nothing should run `FAIL`.
+
+The zip appears at `release/music-player-1.0.0-windows-x64.zip` (the version
+number is the one in `desktop/package.json`; Step 3 printed the exact file name
+for you). If you built it on a different computer, copy that file to the Windows
+PC with a USB stick or your own shared folder.
+
+> **Only use a zip you built yourself, or one you got directly from the person
+> who built it.** A zip from anywhere else could have been changed by someone
+> else, and Windows would still open it. If you are not sure where it came from,
+> stop.
+
+### Step 2 — unblock the zip
+
+Right-click the zip, choose **Properties**, tick **Unblock** if it is shown, then
+click **OK**.
+
+### Step 3 — extract it
+
+Right-click the zip and choose **Extract All…**, then pick a folder such as
+Documents and click **Extract**. Don't run the app from inside the zip: it needs
+to be extracted first.
+
+### Step 4 — start it
+
+Open the new **MusicPlayer** folder and double-click **MusicPlayer.exe**.
+
+### Step 5 — if Windows stops it
+
+If **Windows protected your PC** appears, and you built the zip yourself or got
+it directly from the person who built it, click **More info**, then click
+**Run anyway**. If you are not sure where the zip came from, click
+**Don't run**.
+
+### Step 6 — make a shortcut (optional)
+
+Right-click **MusicPlayer.exe**, choose **Send to**, then **Desktop (create
+shortcut)**. You can also drag the exe onto the taskbar to pin it.
+
+### Keeping and updating your things
+
+- Your library is kept in `%APPDATA%\MusicPlayer`. The app folder and the
+  library are separate, so replacing the app folder never loses your music.
+- To update, delete the old app folder and extract the newer zip in its place.
+  Your library, its order and your settings stay as they were.
+- Starting the app a second time brings the window you already have to the
+  front; it never opens a second one.
+- To uninstall, delete the app folder, and also the `%APPDATA%\MusicPlayer`
+  folder if you want the library gone too.
+- To make a newer version, run the three commands from Step 1 again.
+
+### If something goes wrong
+
+- **A missing DLL message, or the app closes at once:** it was started from
+  inside the zip. Extract the zip first (Step 3), then run the exe from the
+  extracted folder.
+- **`npm run package:win` stops with "Could not download Electron for
+  Windows":** there is no internet, or it dropped. Check the connection and run
+  `npm run package:win` again.
+- **`npm test` on Windows says "Skipped on Windows" for a few symlink tests:**
+  that is expected. Windows only lets some of those files be made when Developer
+  Mode is on, so the tests that need one say SKIP instead of failing.
+
+---
+
+## Install on Android
+
+There is no ready-made APK to download: you build it yourself from this folder.
+Building the APK needs a computer with Android Studio or the Android SDK
+installed. Without one, `npm run verify:android` prints `SKIP` and no APK is
+made — that is not an error, it just means this computer cannot build it.
+
+**What you need:**
+
+- JDK 17 and Android Studio (or the Android SDK, with `ANDROID_HOME` set to its
+  folder).
+- A phone or tablet running Android 8.0 (API 26) or later — the `minSdk` in
+  `android/app/build.gradle.kts`.
+
+### Debug build (the quick way)
+
+1. `npm run verify:android` — copies the player into the app, runs the Kotlin
+   tests and builds the debug APK. Every line it prints should say `PASS`.
+2. The APK is at `android/app/build/outputs/apk/debug/app-debug.apk`.
+3. Put it on the phone, either way:
+   - plug the phone in with a USB cable, turn on USB debugging and run
+     `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`; or
+   - copy the file to the phone with a USB cable, tap it in the phone's file
+     manager, and allow **Install unknown apps** for that app when Android asks.
+4. Open **Music Player** from the app list.
+
+The debug APK is signed with Android's throwaway debug key. It is fine for your
+own phone; use the release build below for anything you keep or share.
+
+### Release build (signed, for keeping or sharing)
+
+Everything here runs from the project folder.
+
+1. Make the signing key (once per machine):
+
+   ```sh
+   node scripts/make-android-keystore.js
+   ```
+
+   It writes `android/keystore/musicplayer-release.jks` (the key) and
+   `android/keystore.properties` (the passwords and key alias) and prints both
+   paths. Running it again reuses the key. It needs `keytool`, which comes with
+   the JDK.
+
+   The signing settings in `android/app/build.gradle.kts` are read from
+   `android/keystore.properties`, using exactly these four property names:
+   `storeFile`, `storePassword`, `keyAlias`, `keyPassword`.
+
+2. Build the release APK. From the `android/` folder:
+
+   ```sh
+   ./gradlew :app:assembleRelease
+   ```
+
+   On Windows, use `gradlew.bat :app:assembleRelease` instead.
+
+3. The signed APK is at `android/app/build/outputs/apk/release/app-release.apk`.
+   Install it the same way as the debug APK (step 3 above).
+
+> **Keep the key and its passwords safe and backed up** —
+> `android/keystore/musicplayer-release.jks` and `android/keystore.properties`.
+> Both are gitignored on purpose: never commit them, never put them in a zip and
+> never send them to anyone. Without them, no future update will install over
+> the app you have on your phone, and you would have to uninstall it first — and
+> uninstalling deletes your library.
+
+### Keeping and updating your things
+
+- Your library is kept in the app's own private storage on the phone. An update
+  keeps it only when the new APK is signed with the same key.
+- Uninstalling the app, or clearing its storage in Android settings, deletes the
+  library.
+- **Add files** opens the phone's own file picker. You can pick several files
+  at once.
+- Links to other websites open in your normal browser, never inside the app.
+
+### If something goes wrong
+
+- **"App not installed":** the update was signed with a different key from the
+  app already on the phone. Uninstall the old app first (this deletes its
+  library), then install the new APK.
+- **`npm run verify:android` prints `SKIP`:** no Android SDK was found on this
+  computer. Install Android Studio, or set `ANDROID_HOME` to your SDK folder,
+  then run it again.
+
+---
+
 ## Features
 
 **Import**
