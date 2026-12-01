@@ -647,3 +647,340 @@ test('packaging: .gitignore keeps the generated wrapper outputs out of git', () 
     assert.ok(lines.indexOf(entry) !== -1, entry + ' is listed in .gitignore');
   }
 });
+
+/* -------------------------------------------------------------------------
+ * scripts/zip-dir.js — the Windows archive step
+ *
+ * The Windows build ends with `node scripts/zip-dir.js
+ * dist/electron/win-unpacked dist/MusicPlayer-windows-x64.zip
+ * MusicPlayer-windows-x64`, so unzipping anywhere yields one folder with
+ * MusicPlayer.exe inside. The writer is hand-written (the build story is "just
+ * Node + npm": no zip binary, no npm package), so these tests read the archive
+ * back with an INDEPENDENT parser — an EOCD and central-directory reader of
+ * their own, inflating through zlib and checking CRCs — rather than trusting the
+ * writer's own helpers to agree with themselves.
+ * ---------------------------------------------------------------------- */
+
+const zlib = require('node:zlib');
+
+const ZIP_SCRIPT = path.join(ROOT, 'scripts', 'zip-dir.js');
+const zipDir = require(ZIP_SCRIPT);
+
+const LOCAL_SIGNATURE = 0x04034b50;
+const CENTRAL_SIGNATURE = 0x02014b50;
+const EOCD_SIGNATURE = 0x06054b50;
+
+/**
+ * CRC-32 of a buffer, independent of scripts/zip-dir.js: node:zlib exposes one
+ * on modern Node, and this file carries its own table for older runtimes.
+ */
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function referenceCrc32(buffer) {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buffer) >>> 0;
+  }
+  let crc = 0xffffffff;
+  for (let index = 0; index < buffer.length; index += 1) {
+    crc = CRC_TABLE[(crc ^ buffer[index]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** The offset of the end-of-central-directory record, found from the end. */
+function findEocd(buffer) {
+  const earliest = Math.max(0, buffer.length - (22 + 0xffff));
+  for (let offset = buffer.length - 22; offset >= earliest; offset -= 1) {
+    if (buffer.readUInt32LE(offset) === EOCD_SIGNATURE) {
+      return offset;
+    }
+  }
+  throw new Error('no end-of-central-directory record in the archive');
+}
+
+/**
+ * Read an archive the way a ZIP tool would: EOCD → central directory → local
+ * headers → data. Returns one object per entry with its stored fields and the
+ * inflated bytes. Every structural field is asserted, so a writer that gets an
+ * offset or a length wrong fails here instead of "working" by accident.
+ */
+function readArchive(buffer) {
+  const eocd = findEocd(buffer);
+  assert.equal(buffer.readUInt16LE(eocd + 4), 0, 'the archive is a single disk');
+  assert.equal(buffer.readUInt16LE(eocd + 6), 0, 'the directory lives on that disk');
+  const entryCount = buffer.readUInt16LE(eocd + 10);
+  assert.equal(buffer.readUInt16LE(eocd + 8), entryCount, 'both entry counts agree');
+  assert.equal(buffer.readUInt16LE(eocd + 20), 0, 'no archive comment');
+  const directorySize = buffer.readUInt32LE(eocd + 12);
+  const directoryOffset = buffer.readUInt32LE(eocd + 16);
+  assert.equal(directoryOffset + directorySize, eocd,
+    'the central directory ends exactly where the EOCD starts');
+
+  const entries = [];
+  let cursor = directoryOffset;
+  for (let index = 0; index < entryCount; index += 1) {
+    assert.equal(buffer.readUInt32LE(cursor), CENTRAL_SIGNATURE, 'central header signature at ' + cursor);
+    const flags = buffer.readUInt16LE(cursor + 8);
+    const method = buffer.readUInt16LE(cursor + 10);
+    const dosTime = buffer.readUInt16LE(cursor + 12);
+    const dosDate = buffer.readUInt16LE(cursor + 14);
+    const crc = buffer.readUInt32LE(cursor + 16);
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const nameLength = buffer.readUInt16LE(cursor + 28);
+    const extraLength = buffer.readUInt16LE(cursor + 30);
+    const commentLength = buffer.readUInt16LE(cursor + 32);
+    const localOffset = buffer.readUInt32LE(cursor + 42);
+    const name = buffer.toString('ascii', cursor + 46, cursor + 46 + nameLength);
+
+    assert.equal(buffer.readUInt32LE(localOffset), LOCAL_SIGNATURE, 'local header for ' + name);
+    const localNameLength = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+    assert.equal(buffer.toString('ascii', localOffset + 30, localOffset + 30 + localNameLength), name,
+      'the two headers name ' + name + ' identically');
+    assert.equal(buffer.readUInt16LE(localOffset + 8), method, 'the local header agrees on the method');
+    assert.equal(buffer.readUInt32LE(localOffset + 14), crc, 'the local header agrees on the CRC');
+
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const stored = buffer.subarray(dataStart, dataStart + compressedSize);
+    const content = method === 0 ? Buffer.from(stored) : zlib.inflateRawSync(stored);
+    entries.push({
+      name,
+      method,
+      flags,
+      crc,
+      dosDate,
+      dosTime,
+      compressedSize,
+      uncompressedSize,
+      localOffset,
+      content
+    });
+    cursor += 46 + nameLength + extraLength + commentLength;
+  }
+  assert.equal(cursor, eocd, 'every central-directory byte was read');
+  return entries;
+}
+
+/** Run scripts/zip-dir.js as a real child process. */
+function runZip(args, cwd) {
+  const result = childProcess.spawnSync(process.execPath, [ZIP_SCRIPT].concat(args), {
+    cwd: cwd || ROOT,
+    encoding: 'utf8'
+  });
+  assert.ok(result.status !== null, 'the zip CLI ran at all: ' + (result.stderr || ''));
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    output: (result.stdout || '') + (result.stderr || '')
+  };
+}
+
+/** A fresh temporary directory. */
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix || 'music-player-zip-'));
+}
+
+/**
+ * A small tree shaped like electron-builder's win-unpacked output: a top-level
+ * .exe with binary bytes, a nested directory, a zero-byte file and a file whose
+ * name has a space in it (the Windows tree has plenty of those).
+ */
+function buildSampleTree() {
+  const root = tempDir();
+  const files = {
+    'MusicPlayer.exe': Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x0d, 0x0a, 0x00, 0x01]),
+    'empty.txt': Buffer.alloc(0),
+    'locales/en-US.pak': Buffer.from('locale data '.repeat(50)),
+    'resources/app.asar': Buffer.from(Array.from({ length: 5000 }, (unused, index) => index % 251))
+  };
+  for (const [relative, content] of Object.entries(files)) {
+    const absolute = path.join(root, relative);
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, content);
+  }
+  return { root, files };
+}
+
+test('zip: a nested tree zips under its root folder, with a valid directory, CRCs and data', (t) => {
+  const tree = buildSampleTree();
+  t.after(() => fs.rmSync(tree.root, { recursive: true, force: true }));
+  const output = path.join(tempDir(), 'out.zip');
+  t.after(() => fs.rmSync(path.dirname(output), { recursive: true, force: true }));
+
+  // The real command shape: <srcDir> <outZip> <rootFolder>.
+  const run = runZip([tree.root, output, 'MusicPlayer-windows-x64']);
+  assert.equal(run.status, 0, 'the CLI exits 0: ' + run.output);
+  assert.ok(fs.existsSync(output), 'the CLI wrote the archive');
+  assert.match(run.stdout, /wrote /, 'the CLI says where the archive landed');
+
+  const archive = fs.readFileSync(output);
+  const entries = readArchive(archive);
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    [
+      'MusicPlayer-windows-x64/MusicPlayer.exe',
+      'MusicPlayer-windows-x64/empty.txt',
+      'MusicPlayer-windows-x64/locales/en-US.pak',
+      'MusicPlayer-windows-x64/resources/app.asar'
+    ],
+    'every entry sits under the root folder, nested paths kept, entries sorted'
+  );
+
+  for (const entry of entries) {
+    const relative = entry.name.slice('MusicPlayer-windows-x64/'.length);
+    const expected = tree.files[relative];
+    assert.ok(expected, 'the archive names a file that is in the tree: ' + entry.name);
+    assert.deepEqual(entry.content, expected, entry.name + ' comes back byte for byte');
+    assert.equal(entry.uncompressedSize, expected.length, entry.name + ' records its real size');
+    assert.equal(entry.crc, referenceCrc32(expected), entry.name + ' has the correct CRC-32');
+    assert.equal(entry.flags, 0, entry.name + ' sets no general-purpose flags');
+    assert.equal(entry.dosTime, zipDir.FIXED_DOS_TIME, entry.name + ' carries the fixed DOS time');
+    assert.equal(entry.dosDate, zipDir.FIXED_DOS_DATE, entry.name + ' carries the fixed DOS date');
+    if (expected.length === 0) {
+      assert.equal(entry.method, 0, entry.name + ' (empty) is STOREd');
+      assert.equal(entry.compressedSize, 0);
+    } else {
+      assert.equal(entry.method, 8, entry.name + ' is DEFLATEd');
+      // Raw DEFLATE can grow incompressible data by a few bytes of block
+      // headers, so this is a sanity bound, not a compression claim.
+      assert.ok(entry.compressedSize <= expected.length + 32,
+        entry.name + ' is not meaningfully larger than its input');
+    }
+  }
+
+  // The repetitive file really is deflated: it is stored smaller than it is.
+  const pak = entries.find((entry) => entry.name.endsWith('locales/en-US.pak'));
+  assert.ok(pak.compressedSize < pak.uncompressedSize / 2,
+    'a repetitive file compresses (' + pak.compressedSize + ' < ' + pak.uncompressedSize + ')');
+
+  // The exe itself: a plain read of the first local header, no helpers involved.
+  assert.equal(archive.readUInt32LE(0), LOCAL_SIGNATURE);
+  assert.ok(archive.length > 0);
+});
+
+test('zip: the same tree always produces byte-identical archives', (t) => {
+  const tree = buildSampleTree();
+  t.after(() => fs.rmSync(tree.root, { recursive: true, force: true }));
+  const outDir = tempDir();
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+
+  const first = path.join(outDir, 'first.zip');
+  const second = path.join(outDir, 'second.zip');
+  assert.equal(runZip([tree.root, first, 'MusicPlayer-windows-x64']).status, 0);
+  assert.equal(runZip([tree.root, second, 'MusicPlayer-windows-x64']).status, 0);
+  const firstBytes = fs.readFileSync(first);
+  assert.deepEqual(fs.readFileSync(second), firstBytes,
+    'two runs over the same tree are byte-identical (fixed timestamps, sorted entries)');
+
+  // Copying the tree (new mtimes, new directory) must not change the bytes: the
+  // archive is a function of the file names and contents only.
+  const copy = path.join(outDir, 'copy');
+  fs.cpSync(tree.root, copy, { recursive: true });
+  const future = new Date('2031-05-04T03:02:01Z');
+  for (const relative of Object.keys(tree.files)) {
+    fs.utimesSync(path.join(copy, relative), future, future);
+  }
+  const third = path.join(outDir, 'third.zip');
+  assert.equal(runZip([copy, third, 'MusicPlayer-windows-x64']).status, 0);
+  assert.deepEqual(fs.readFileSync(third), firstBytes,
+    'a copy with different mtimes zips to the same bytes');
+
+  // And the in-process builder agrees with what the CLI wrote.
+  assert.deepEqual(zipDir.buildZipBuffer(tree.root, 'MusicPlayer-windows-x64').buffer, firstBytes,
+    'buildZipBuffer and the CLI produce the same archive');
+});
+
+test('zip: a missing or empty source directory is refused with exit 1', (t) => {
+  const outDir = tempDir();
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const output = path.join(outDir, 'out.zip');
+
+  const missing = path.join(outDir, 'nowhere');
+  const missingRun = runZip([missing, output, 'MusicPlayer-windows-x64']);
+  assert.equal(missingRun.status, 1, 'a missing srcDir exits 1');
+  assert.match(missingRun.stderr, /no source directory to zip/);
+  assert.ok(!fs.existsSync(output), 'nothing is written for a missing srcDir');
+
+  const empty = path.join(outDir, 'empty-tree');
+  fs.mkdirSync(empty);
+  const emptyRun = runZip([empty, output, 'MusicPlayer-windows-x64']);
+  assert.equal(emptyRun.status, 1, 'an empty srcDir exits 1');
+  assert.match(emptyRun.stderr, /empty directory/);
+  assert.ok(!fs.existsSync(output), 'nothing is written for an empty srcDir');
+
+  // The exported functions refuse the same cases, so a caller cannot slip past.
+  assert.throws(() => zipDir.writeZip(missing, 'MusicPlayer-windows-x64', output), /no source directory/);
+  assert.throws(() => zipDir.writeZip(empty, 'MusicPlayer-windows-x64', output), /empty directory/);
+});
+
+test('zip: non-ASCII entry names and unsafe paths are refused, never written', (t) => {
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const outDir = tempDir();
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const output = path.join(outDir, 'out.zip');
+
+  fs.writeFileSync(path.join(root, 'café.txt'), 'accented name');
+  const accented = runZip([root, output, 'MusicPlayer-windows-x64']);
+  assert.equal(accented.status, 1, 'an accented file name exits 1');
+  assert.match(accented.stderr, /non-ASCII/);
+  assert.ok(!fs.existsSync(output), 'nothing is written when a name cannot be represented');
+
+  // The same rule for the root folder, and for names that would escape the
+  // archive or mean something different to an extractor.
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, 'plain.txt'), 'plain');
+  const accentedRoot = runZip([root, output, 'Música']);
+  assert.equal(accentedRoot.status, 1, 'an accented root folder exits 1');
+  assert.match(accentedRoot.stderr, /non-ASCII/);
+
+  assert.throws(() => zipDir.normalizeRootFolder('../escape'), /unsafe/);
+  assert.throws(() => zipDir.normalizeRootFolder('a/b/../c'), /unsafe/);
+  assert.throws(() => zipDir.assertEntryName('back\\slash.txt'), /backslash/);
+  assert.throws(() => zipDir.normalizeRootFolder('   '), /root folder name is required/);
+
+  if (SYMLINKS_OK) {
+    const linked = path.join(root, 'link-to-nothing');
+    fs.symlinkSync(path.join(root, 'missing-target'), linked);
+    const symlinked = runZip([root, output, 'MusicPlayer-windows-x64']);
+    assert.equal(symlinked.status, 1, 'a symlink in the tree exits 1');
+    assert.match(symlinked.stderr, /refusing to zip a symlink/);
+    assert.ok(!fs.existsSync(output), 'nothing is written when the tree is not plain files');
+  }
+});
+
+test('zip: --help documents the CLI and bad arguments exit 1', () => {
+  const help = runZip(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /Usage: node scripts\/zip-dir\.js <srcDir> <outZip> <rootFolder>/);
+  assert.match(help.stdout, /MusicPlayer-windows-x64/);
+  assert.match(help.stdout, /ASCII/);
+  assert.equal(zipDir.parseArgs(['--help']).help, true);
+
+  const failures = [
+    [[], /give exactly three arguments/],
+    [['a', 'b'], /give exactly three arguments/],
+    [['a', 'b', 'c', 'd'], /give exactly three arguments/],
+    [['--nope', 'a', 'b', 'c'], /unknown argument: --nope/],
+    [['-x', 'a', 'b', 'c'], /unknown argument: -x/]
+  ];
+  for (const [args, pattern] of failures) {
+    const run = runZip(args);
+    assert.equal(run.status, 1, 'bad arguments exit 1: ' + JSON.stringify(args));
+    assert.match(run.stderr, pattern);
+    assert.match(run.stderr, /Usage: node scripts\/zip-dir\.js/, 'the usage line is printed');
+  }
+});
