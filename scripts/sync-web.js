@@ -289,7 +289,9 @@ const PROTECTED_DIRS = ['test', 'scripts', 'android', 'desktop', 'dist', 'node_m
  */
 function contains(parent, child) {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
-  return rel === '' || rel.split(path.sep)[0] !== '..';
+  // On Windows, folders on different drives have no relative path: path.relative
+  // returns the child's absolute path, which is never inside the parent.
+  return rel === '' || (rel.split(path.sep)[0] !== '..' && !path.isAbsolute(rel));
 }
 
 /** True for exactly the two configured generated-copy directories. */
