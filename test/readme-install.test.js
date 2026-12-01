@@ -101,7 +101,7 @@ test('both install sections sit straight after "How to run"', () => {
 });
 
 test('the Windows section numbers its steps and keeps Step 1 first', () => {
-  const step1 = WINDOWS.text.indexOf('### Step 1 — build the zip (once)');
+  const step1 = WINDOWS.text.indexOf('### Step 1 — get the zip');
   const step2 = WINDOWS.text.indexOf('### Step 2 — unblock the zip');
   assert.notEqual(step1, -1, 'Step 1 heading is there');
   assert.ok(step2 > step1, 'Step 2 comes after Step 1');
@@ -155,8 +155,8 @@ test('Step 1 gives the three commands in order, with Internet only for the first
   assert.match(step1, /internet/i, 'Step 1 says the first run needs the internet');
 });
 
-test('the no-download rule is stated before "Run anyway" is mentioned', () => {
-  const warning = WINDOWS.text.search(/Only use a zip you built yourself/);
+test('the where-the-zip-comes-from rule is stated before "Run anyway" is mentioned', () => {
+  const warning = WINDOWS.text.search(/Only use the zip from the release page above, one you built yourself/);
   const runAnyway = WINDOWS.text.search(/Run\s+anyway/);
   assert.notEqual(warning, -1, 'the "you built it yourself" rule is stated');
   assert.notEqual(runAnyway, -1, '"Run anyway" is named');
@@ -312,17 +312,27 @@ test('the Android notes cover updates, uninstalling and "App not installed"', ()
 });
 
 /* -------------------------------------------------------------------------
- * Nothing links to a download
+ * Downloads: the Windows zip from this project's own release page only
  * ---------------------------------------------------------------------- */
 
-test('the install sections link to no Releases page and no download address', () => {
-  for (const [label, text] of [['Windows', WINDOWS.text], ['Android', ANDROID.text]]) {
-    assert.ok(!/releases/i.test(text), label + ': no Releases page');
-    assert.ok(!/https?:\/\//i.test(text), label + ': no http(s) address');
-    // GitHub or a download host named without a scheme.
-    assert.ok(!/github\.com|gitlab\.com|dropbox|drive\.google/i.test(text), label + ': no download site');
-  }
-  assert.match(WINDOWS.text, /There is no download page/);
+const RELEASE_URL = 'https://github.com/MEZTKING/MusicPlayer/releases/tag/v' + DESKTOP_MANIFEST.version;
+
+test('the Windows section links only to this version\'s release page, and names its zip', () => {
+  const addresses = WINDOWS.text.match(/https?:\/\/[^\s)>\]]+/gi) || [];
+  assert.deepEqual(addresses, [RELEASE_URL], 'one address: the release page for this version');
+  const step1 = WINDOWS.text.slice(
+    WINDOWS.text.indexOf('### Step 1'),
+    WINDOWS.text.indexOf('### Step 2')
+  );
+  assert.ok(step1.indexOf(RELEASE_URL) !== -1, 'the download link is in Step 1');
+  assert.ok(step1.indexOf(path.basename(ZIP_REL)) !== -1, 'Step 1 names the zip to download');
+  assert.ok(!/gitlab\.com|dropbox|drive\.google/i.test(WINDOWS.text), 'no other download site');
+});
+
+test('the Android section links to no download', () => {
+  assert.ok(!/releases/i.test(ANDROID.text), 'no Releases page');
+  assert.ok(!/https?:\/\//i.test(ANDROID.text), 'no http(s) address');
+  assert.ok(!/github\.com|gitlab\.com|dropbox|drive\.google/i.test(ANDROID.text), 'no download site');
   assert.match(ANDROID.text, /There is no ready-made APK to download/);
 });
 

@@ -44,14 +44,17 @@ Notes:
 ## Install on Windows
 
 The Windows app is the same player in its own window, with the library kept on
-the PC between launches. There is no download page: you build the zip on a
-computer yourself, or get it directly from the person who built it.
+the PC between launches. Download the ready-made zip, or build it yourself.
 
 **What you need:** Windows 10 or 11, 64-bit.
 
-### Step 1 — build the zip (once)
+### Step 1 — get the zip
 
-On a computer with Node.js 20.6 or later installed (see `engines` in
+**Download it:** on the
+[Music Player 1.0.0 release page](https://github.com/MEZTKING/MusicPlayer/releases/tag/v1.0.0),
+under **Assets**, click `music-player-1.0.0-windows-x64.zip` (about 155 MB).
+
+**Or build it yourself:** on a computer with Node.js 20.6 or later installed (see `engines` in
 `package.json`), open a terminal in the project folder and run these three
 commands, one after the other:
 
@@ -66,8 +69,8 @@ number is the one in `desktop/package.json`; Step 3 printed the exact file name
 for you). If you built it on a different computer, copy that file to the Windows
 PC with a USB stick or your own shared folder.
 
-> **Only use a zip you built yourself, or one you got directly from the person
-> who built it.** A zip from anywhere else could have been changed by someone
+> **Only use the zip from the release page above, one you built yourself, or one
+> you got directly from the person who built it.** A zip from anywhere else could have been changed by someone
 > else, and Windows would still open it. If you are not sure where it came from,
 > stop.
 
@@ -88,8 +91,9 @@ Open the new **MusicPlayer** folder and double-click **MusicPlayer.exe**.
 
 ### Step 5 — if Windows stops it
 
-If **Windows protected your PC** appears, and you built the zip yourself or got
-it directly from the person who built it, click **More info**, then click
+If **Windows protected your PC** appears, and the zip came from the release page
+above, you built it yourself or you got it directly from the person who built
+it, click **More info**, then click
 **Run anyway**. If you are not sure where the zip came from, click
 **Don't run**.
 
